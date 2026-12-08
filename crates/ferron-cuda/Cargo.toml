@@ -1,0 +1,22 @@
+[package]
+name = "ferron-cuda"
+description = "CUDA GPU backend for Ferron: hand-written driver-API bindings and kernels, no external crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["cuda", "gpu", "nvrtc", "gpgpu", "machine-learning"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+ferron-tensor.workspace = true
+
+# Not `[lints] workspace = true`: the workspace forbids `unsafe` outright,
+# while this crate needs it for FFI. Here it is denied crate-wide and
+# allowed only in the `sys` module (see src/lib.rs).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,28 @@
+[package]
+name = "ferron"
+description = "Ferron — machine intelligence, forged in Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["machine-learning", "deep-learning", "neural-network", "autograd", "gpt2"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+ferron-tensor.workspace = true
+ferron-autograd.workspace = true
+ferron-cuda.workspace = true
+ferron-data.workspace = true
+ferron-ml.workspace = true
+ferron-models.workspace = true
+ferron-nn.workspace = true
+ferron-optim.workspace = true
+ferron-plot.workspace = true
+ferron-text.workspace = true
+
+[lints]
+workspace = true

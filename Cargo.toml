@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Ferron — machine intelligence, forged in Rust. Machine learning built from scratch."
+repository = "https://github.com/softpixel-in/ferron"
+homepage = "https://github.com/softpixel-in/ferron"
+readme = "README.md"
+authors = ["The Ferron contributors"]
+
+[workspace.dependencies]
+ferron-tensor = { path = "crates/ferron-tensor", version = "0.1.0" }
+ferron-autograd = { path = "crates/ferron-autograd", version = "0.1.0" }
+ferron-ml = { path = "crates/ferron-ml", version = "0.1.0" }
+ferron-models = { path = "crates/ferron-models", version = "0.1.0" }
+ferron-nn = { path = "crates/ferron-nn", version = "0.1.0" }
+ferron-cuda = { path = "crates/ferron-cuda", version = "0.1.0" }
+ferron-data = { path = "crates/ferron-data", version = "0.1.0" }
+ferron-optim = { path = "crates/ferron-optim", version = "0.1.0" }
+ferron-plot = { path = "crates/ferron-plot", version = "0.1.0" }
+ferron-text = { path = "crates/ferron-text", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Tensor kernels dominate the run time of tests and examples; optimizing just
+# that crate keeps debug builds of everything else fast to compile and easy
+# to debug, while pretrained-model tests finish in seconds instead of minutes.
+[profile.dev.package.ferron-tensor]
+opt-level = 3

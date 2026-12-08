@@ -1,0 +1,18 @@
+[package]
+name = "ferron-plot"
+description = "Charts for Ferron: training-history logging, line charts and heatmaps as SVG or interactive HTML."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["plotting", "chart", "svg", "visualization", "training"]
+categories = ["visualization", "science"]
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "ferron-text"
+description = "Text processing for Ferron: byte-level BPE tokenization (GPT-2 compatible)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tokenizer", "bpe", "gpt2", "nlp", "text"]
+categories = ["text-processing", "science"]
+
+[dependencies]
+ferron-tensor.workspace = true
+
+[lints]
+workspace = true

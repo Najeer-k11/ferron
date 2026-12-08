@@ -1,0 +1,19 @@
+[package]
+name = "ferron-autograd"
+description = "Reverse-mode automatic differentiation for Ferron tensors."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["autograd", "autodiff", "gradient", "backpropagation", "machine-learning"]
+categories = ["science", "mathematics"]
+
+[dependencies]
+ferron-tensor.workspace = true
+
+[lints]
+workspace = true

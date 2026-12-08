@@ -1,0 +1,19 @@
+[package]
+name = "ferron-ml"
+description = "Classical machine learning for Ferron: linear models, k-means, PCA, decision trees, k-NN."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["machine-learning", "regression", "kmeans", "pca", "decision-tree"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+ferron-tensor.workspace = true
+
+[lints]
+workspace = true

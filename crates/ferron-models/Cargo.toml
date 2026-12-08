@@ -1,0 +1,21 @@
+[package]
+name = "ferron-models"
+description = "Ready-made model architectures for Ferron (GPT-2), loadable from pretrained safetensors weights."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["gpt2", "transformer", "llm", "language-model", "pretrained"]
+categories = ["science"]
+
+[dependencies]
+ferron-tensor.workspace = true
+ferron-autograd.workspace = true
+ferron-nn.workspace = true
+
+[lints]
+workspace = true

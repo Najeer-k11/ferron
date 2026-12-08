@@ -1,0 +1,19 @@
+[package]
+name = "ferron-data"
+description = "Datasets, data loaders and file readers (IDX/MNIST, CSV) for Ferron."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["dataset", "dataloader", "mnist", "csv", "machine-learning"]
+categories = ["science"]
+
+[dependencies]
+ferron-tensor.workspace = true
+
+[lints]
+workspace = true
