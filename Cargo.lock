@@ -85,3 +85,17 @@ version = "0.1.0"
 dependencies = [
  "ferron-tensor",
 ]
+
+[[package]]
+name = "storyteller"
+version = "0.1.0"
+dependencies = [
+ "ferron-autograd",
+ "ferron-cuda",
+ "ferron-models",
+ "ferron-nn",
+ "ferron-optim",
+ "ferron-plot",
+ "ferron-tensor",
+ "ferron-text",
+]

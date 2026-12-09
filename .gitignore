@@ -14,5 +14,6 @@ GEMINI.md
 .aider*
 .github/copilot-instructions.md
 
-# Datasets
+# Datasets and training runs (checkpoints, logs)
 /data
+/runs

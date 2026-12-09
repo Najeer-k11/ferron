@@ -1,0 +1,24 @@
+[package]
+name = "storyteller"
+description = "A small GPT trained from scratch with Ferron on TinyStories-Instruct: instructions in, stories out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+ferron-tensor.workspace = true
+ferron-autograd.workspace = true
+ferron-cuda.workspace = true
+ferron-models.workspace = true
+ferron-nn.workspace = true
+ferron-optim.workspace = true
+ferron-plot.workspace = true
+ferron-text.workspace = true
+
+[lints]
+workspace = true

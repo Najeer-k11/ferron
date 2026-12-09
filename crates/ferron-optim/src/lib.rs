@@ -154,6 +154,56 @@ impl Adam {
         self.weight_decay = weight_decay;
         self
     }
+
+    /// The optimizer state, for checkpointing: the number of steps taken
+    /// and, per parameter (in the order given to [`new`](Self::new)), the
+    /// moment estimates `[m, v]` — empty for a parameter that has not been
+    /// updated yet. Tensors live where the parameters do.
+    pub fn state(&self) -> (u64, &[Vec<Tensor>]) {
+        (self.t as u64, &self.state)
+    }
+
+    /// Restores a state saved from [`state`](Self::state), moving the
+    /// moments to each parameter's device, so training resumes exactly
+    /// where it stopped (bias correction included).
+    ///
+    /// # Panics
+    /// If the state does not match the parameters (count, shapes, or
+    /// number of moments).
+    pub fn load_state(&mut self, steps: u64, state: Vec<Vec<Tensor>>) {
+        assert_eq!(
+            state.len(),
+            self.params.len(),
+            "Adam state has {} entries for {} parameters",
+            state.len(),
+            self.params.len()
+        );
+        for (i, (p, s)) in self.params.iter().zip(&state).enumerate() {
+            let value = p.value();
+            assert!(
+                s.is_empty() || s.len() == 2,
+                "Adam state {i} has {} moments, expected 0 or 2",
+                s.len()
+            );
+            for m in s {
+                assert_eq!(
+                    m.shape(),
+                    value.shape(),
+                    "Adam state {i} does not match its parameter"
+                );
+            }
+        }
+        self.t = i32::try_from(steps).expect("step count fits in i32");
+        self.state = self
+            .params
+            .iter()
+            .zip(state)
+            .map(|(p, s)| {
+                let value = p.value();
+                s.iter().map(|m| m.to_device_of(&value)).collect()
+            })
+            .collect();
+    }
 }
 
 impl Optimizer for Adam {

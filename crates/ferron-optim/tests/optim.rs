@@ -117,3 +117,28 @@ fn schedules() {
     c.apply(&mut opt, 50);
     assert!(close(opt.lr(), 0.5));
 }
+
+#[test]
+fn adam_resumes_exactly_from_saved_state() {
+    // Loss Σ (w − 3)² over two parameters, one of which starts with no grad.
+    let run = |steps: usize, resume_at: Option<usize>| -> Vec<f32> {
+        let w = Var::parameter(Tensor::from_slice(&[0.0, 1.0, -2.0], &[3]));
+        let mut opt = Adam::new(vec![w.clone()], 0.1).weight_decay(0.01);
+        for i in 0..steps {
+            if Some(i) == resume_at {
+                // Save, rebuild the optimizer from scratch, restore.
+                let (t, state) = opt.state();
+                let state = state.to_vec();
+                opt = Adam::new(vec![w.clone()], 0.1).weight_decay(0.01);
+                opt.load_state(t, state);
+            }
+            opt.zero_grad();
+            let d = w.add_scalar(-3.0);
+            let loss = d.mul(&d).sum();
+            loss.backward();
+            opt.step();
+        }
+        w.value().data().to_vec()
+    };
+    assert_eq!(run(20, None), run(20, Some(7)));
+}

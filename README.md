@@ -38,11 +38,13 @@ for (x, y) in DataLoader::new(&train, 64).shuffle(0).iter() {
 ## Architecture
 
 ```
+storyteller         a small GPT trained from scratch on TinyStories (see below)
 ferron              facade: re-exports, prelude, examples
 ├── ferron-models   GPT-2 (loads Hugging Face safetensors checkpoints),
 │                   KV-cached generation, greedy / top-k sampling
 ├── ferron-text     byte-level BPE tokenizer (GPT-2 vocab.json/merges.txt),
-│                   hand-written equivalent of GPT-2's pre-tokenizer regex
+│                   hand-written equivalent of GPT-2's pre-tokenizer regex,
+│                   BPE vocabulary trainer
 ├── ferron-cuda     GPU backend: own CUDA driver/NVRTC bindings (dlopen),
 │                   hand-written kernels, GpuTensor, transparent matmul offload
 ├── ferron-plot     training history (CSV), line charts, heatmaps /
@@ -50,7 +52,8 @@ ferron              facade: re-exports, prelude, examples
 ├── ferron-ml       linear/ridge & logistic regression, k-means++, PCA,
 │                   CART decision trees, k-NN, metrics
 ├── ferron-optim    SGD (momentum, weight decay), Adam/AdamW, RMSprop,
-│                   LR schedules (step, exponential, cosine, warm-up), clipping
+│                   LR schedules (step, exponential, cosine, warm-up), clipping,
+│                   saving/restoring Adam state for exact resume
 ├── ferron-nn       Module trait (train/eval, buffers), Linear, Conv2d,
 │                   Max/AvgPool2d, Dropout, BatchNorm, LayerNorm, Embedding,
 │                   RNN, LSTM, GELU, multi-head attention, Transformer encoder and
@@ -268,6 +271,38 @@ numbers it never saw in training by greedy decoding.
 Embedding lookups and their gradients run on the GPU (a deterministic
 scatter-add: each table row sums its contributions in a fixed order), so
 the whole step stays on the device.
+
+### Training a language model from scratch: `storyteller`
+
+`storyteller/` trains a small GPT on TinyStories-Instruct (Eldan & Li,
+2023; CDLA-Sharing-1.0): instructions in (words to use, features, a
+summary), a story out, or a story in and its summary out.
+
+```sh
+./scripts/download_tinystories.sh                     # once, ~2.7 GB
+cargo run --release -p storyteller --bin prepare      # tokenizer + token files, ~8 s
+cargo run --release -p storyteller --bin train -- --preset base --steps 20000
+```
+
+`prepare` learns a 4096-token BPE vocabulary with Ferron's own trainer and
+encodes the 2.7 GB of text into 659M tokens. `train` checkpoints every 500
+steps and resumes bit-exactly when restarted (`touch runs/base/STOP` stops
+it cleanly; `--minutes N` limits a session). A temperature guard pauses
+training while the GPU is above 70 °C or the CPU above 85 °C
+(`--max-gpu-temp`, `--max-cpu-temp`). Each run directory gets
+`history.csv`, a `loss.svg` chart and `samples.txt`, a story generated at
+every evaluation.
+
+Measured throughput on an RTX 4060 Laptop GPU (8 GB), FP32, 512-token
+context, before any temperature pauses:
+
+| preset | parameters | tokens/s | 20,000 steps (328M tokens) |
+|---|---|---|---|
+| `small` | 12.4M | ~20,000 | ~4.5 h |
+| `base` | 27.6M | ~11,100 | ~8.2 h |
+
+No model has been trained to completion yet, and the `generate`
+binary is still to come.
 
 ## Testing
 

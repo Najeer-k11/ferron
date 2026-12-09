@@ -2,7 +2,8 @@
 //!
 //! Text processing for Ferron, written from scratch: a byte-level BPE
 //! tokenizer compatible with GPT-2 (`vocab.json` + `merges.txt`), including
-//! a hand-written equivalent of GPT-2's pre-tokenization regex.
+//! a hand-written equivalent of GPT-2's pre-tokenization regex, and a
+//! trainer that learns new BPE vocabularies from text ([`train`]).
 //!
 //! ```no_run
 //! use ferron_text::BpeTokenizer;
@@ -16,6 +17,7 @@
 
 pub mod bpe;
 pub mod pretokenize;
+pub mod train;
 mod unicode_letters;
 
 pub use bpe::{BpeTokenizer, ENDOFTEXT, byte_to_char};

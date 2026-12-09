@@ -240,6 +240,42 @@ impl BpeTokenizer {
         out.extend(symbols);
     }
 
+    /// Writes the tokenizer as `vocab.json` and `merges.txt` in `dir` (the
+    /// GPT-2 file format, so [`from_files`](Self::from_files) and other
+    /// GPT-2 tooling can load it). Special tokens are part of the vocab
+    /// but must be registered again after loading.
+    pub fn save(&self, dir: impl AsRef<Path>) -> io::Result<()> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let mut vocab = String::from("{");
+        let tokens = self
+            .decoder
+            .iter()
+            .enumerate()
+            .filter_map(|(id, t)| Some((id, t.as_ref()?)));
+        for (i, (id, token)) in tokens.enumerate() {
+            if i > 0 {
+                vocab.push(',');
+            }
+            ferron_tensor::json::write_string(&mut vocab, token);
+            vocab.push_str(&format!(":{id}"));
+        }
+        vocab.push('}');
+        let mut ranked: Vec<(u32, (u32, u32))> = self
+            .merges
+            .iter()
+            .map(|(&pair, &(rank, _))| (rank, pair))
+            .collect();
+        ranked.sort_unstable();
+        let mut merges = String::from("#version: 0.2\n");
+        for (_, (l, r)) in ranked {
+            let spell = |id: u32| self.id_to_token(id).expect("merge parts are in the vocab");
+            merges.push_str(&format!("{} {}\n", spell(l), spell(r)));
+        }
+        std::fs::write(dir.join("vocab.json"), vocab)?;
+        std::fs::write(dir.join("merges.txt"), merges)
+    }
+
     /// Decodes token ids to raw bytes.
     ///
     /// # Panics
@@ -339,6 +375,20 @@ mod tests {
         let ids = tok.encode("é");
         assert_eq!(ids.len(), 2);
         assert_eq!(tok.decode(&ids[..1]), "\u{fffd}");
+    }
+
+    #[test]
+    fn save_and_reload_round_trip() {
+        let tok = toy();
+        let dir = std::env::temp_dir().join(format!("ferron-bpe-save-{}", std::process::id()));
+        tok.save(&dir).unwrap();
+        let back =
+            BpeTokenizer::from_files(dir.join("vocab.json"), dir.join("merges.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back.vocab_size(), tok.vocab_size());
+        assert_eq!(back.num_merges(), tok.num_merges());
+        let text = "lower low lowest";
+        assert_eq!(back.encode(text), tok.encode(text));
     }
 
     #[test]

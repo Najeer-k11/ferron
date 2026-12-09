@@ -427,11 +427,29 @@ impl Gpt2 {
         sampling: Sampling,
         rng: &mut Rng,
     ) -> Vec<usize> {
+        let mut tokens = Vec::new();
+        self.generate_with(prompt, max_new_tokens, sampling, rng, |t| {
+            tokens.push(t);
+            true
+        });
+        tokens
+    }
+
+    /// Like [`generate`](Self::generate), but hands each new token to
+    /// `on_token` as soon as it is chosen (for streaming output) and stops
+    /// when `on_token` returns `false` (e.g. at an end-of-text token).
+    pub fn generate_with(
+        &self,
+        prompt: &[usize],
+        max_new_tokens: usize,
+        sampling: Sampling,
+        rng: &mut Rng,
+        mut on_token: impl FnMut(usize) -> bool,
+    ) {
         assert!(
             !prompt.is_empty(),
             "generate needs at least one prompt token"
         );
-        let mut tokens = prompt.to_vec();
         let mut cache = self.new_cache();
         no_grad(|| {
             // The prompt goes through in one pass, then one token per step.
@@ -444,11 +462,12 @@ impl Gpt2 {
                 let last = h.narrow(1, feed.len() - 1, 1);
                 let logits = self.lm_head(&last).value().clone().into_vec();
                 let token = pick(&logits, sampling, rng);
-                tokens.push(token);
+                if !on_token(token) {
+                    break;
+                }
                 feed = vec![token];
             }
         });
-        tokens.split_off(prompt.len())
     }
 }
 
