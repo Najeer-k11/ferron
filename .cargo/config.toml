@@ -1,0 +1,9 @@
+# Compile for the CPU doing the build, so the GEMM micro-kernel can use
+# its vector extensions (on x86-64: AVX2 + FMA, a 6×16 tile, ~3× the
+# single-core throughput of the baseline x86-64 target).
+#
+# Binaries built this way may not run on older CPUs ("illegal
+# instruction"). To build portable binaries, override it:
+#   RUSTFLAGS="" cargo build --release
+[build]
+rustflags = ["-C", "target-cpu=native"]

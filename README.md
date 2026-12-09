@@ -68,14 +68,23 @@ ferron              facade: re-exports, prelude, examples
 ### Performance
 
 Matrix multiplication follows the GotoBLAS/BLIS structure in safe Rust:
-cache-blocked, packed B panels, a 4×8 register-tiled micro-kernel that the
-compiler auto-vectorizes, and row-parallel threading on `std::thread::scope`.
-On an i7-13620H (16 threads):
+cache blocking, packed A and B panels, and a register-tiled micro-kernel
+that the compiler vectorizes: 6×16 with explicit fused multiply-adds on
+CPUs with AVX2 + FMA, 4×8 otherwise. Large products pack both operands
+once and let threads pull tiles from a shared queue, so faster cores on
+hybrid CPUs do more of the work; smaller ones split rows across threads.
+On an i7-13620H (16 threads), 1024×1024:
 
 | | single thread | all threads |
 |---|---|---|
-| naive i-p-j loop (v0.1) | 28 GFLOP/s | — |
-| 1024×1024 matmul now | 44 GFLOP/s | 198 GFLOP/s |
+| naive i-j-p loop | 0.9 GFLOP/s | — |
+| loops reordered (i-p-j) | 34 GFLOP/s | — |
+| Ferron, baseline x86-64 target | 44 GFLOP/s | 263 GFLOP/s |
+| Ferron, `target-cpu=native` (the default here) | 143 GFLOP/s | 521 GFLOP/s |
+
+`.cargo/config.toml` builds for the host CPU. For binaries that must run
+on other machines, build with `RUSTFLAGS="" cargo build --release`. The
+`matmul_ladder` example times each optimization step side by side.
 
 Convolution kernels are parallel over images and copy contiguous slices.
 Broadcasting iterates over coalesced runs instead of single elements, and
@@ -118,7 +127,7 @@ On an RTX 4060 Laptop GPU:
 
 | | CPU (16 threads) | GPU |
 |---|---|---|
-| 2048² SGEMM | 197 GFLOP/s | 3.2 TFLOP/s |
+| 2048² SGEMM | 603 GFLOP/s | 3.3 TFLOP/s |
 | MNIST CNN, one epoch (`mnist --cnn --gpu`) | 8.4 s | 0.4 s |
 | MNIST CNN, one epoch, batch 512 | — | 0.3 s |
 | MNIST MLP, one epoch (`mnist --gpu`) | 0.9 s | 0.2 s |
@@ -161,6 +170,7 @@ cargo run --release --example transformer_sort   # Transformer sorts digits (99.
 cargo run --release --example seq2seq_numbers -- --gpu  # text to text, see below
 cargo run --release --example classical_ml       # regression, trees, k-NN, k-means, PCA
 cargo run --release --example bench_matmul       # GEMM throughput
+cargo run --release --example matmul_ladder      # naive loop → tuned kernel, step by step
 cargo run --release --example bench_gpu          # GPU vs CPU GEMM
 cargo run --release --example mnist_gpu          # MLP trained on the GPU, ~97.5%
 ./scripts/download_gpt2.sh                       # once, ~550 MB
