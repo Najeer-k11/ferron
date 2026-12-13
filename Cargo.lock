@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "coder"
+version = "0.1.0"
+dependencies = [
+ "ferron-autograd",
+ "ferron-cuda",
+ "ferron-models",
+ "ferron-nn",
+ "ferron-optim",
+ "ferron-plot",
+ "ferron-tensor",
+ "ferron-text",
+ "storyteller",
+]
+
+[[package]]
 name = "ferron"
 version = "0.1.0"
 dependencies = [

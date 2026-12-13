@@ -16,6 +16,7 @@
 //! summaries) with a trained checkpoint; [`Request`] and [`encode_prompt`]
 //! already build its prompts.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ use ferron_optim::Adam;
 use ferron_tensor::safetensors::SafeTensors;
 use ferron_tensor::{Rng, Tensor};
 use ferron_text::BpeTokenizer;
+use ferron_text::pretokenize::pretokenize;
+use ferron_text::train::WordCounts;
 
 /// Separates training examples; one token in the vocabulary.
 pub const EOT: &str = "<|endoftext|>";
@@ -115,6 +118,105 @@ pub fn read_tokens(path: impl AsRef<Path>) -> io::Result<(usize, Vec<u16>)> {
         .map(|&b| u16::from_le_bytes(b))
         .collect();
     Ok((vocab, tokens))
+}
+
+// ---------------------------------------------------------------------------
+// Corpus encoding: text files of examples separated by [`EOT`]
+// ---------------------------------------------------------------------------
+
+/// Splits `text` into about `parts` pieces at end-of-text boundaries.
+pub fn split_at_examples(text: &str, parts: usize) -> Vec<&str> {
+    let mut pieces = Vec::with_capacity(parts);
+    let mut rest = text;
+    let target = text.len().div_ceil(parts.max(1));
+    while rest.len() > target {
+        let mut cut = target;
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        match rest[cut..].find(EOT) {
+            Some(at) => {
+                let end = cut + at + EOT.len();
+                pieces.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            None => break,
+        }
+    }
+    pieces.push(rest);
+    pieces
+}
+
+/// The examples of `text`: the pieces between end-of-text markers, trimmed.
+pub fn examples(text: &str) -> impl Iterator<Item = &str> {
+    text.split(EOT).map(str::trim).filter(|e| !e.is_empty())
+}
+
+pub fn count_words(text: &str, threads: usize) -> WordCounts {
+    let shards: Vec<WordCounts> = std::thread::scope(|s| {
+        let handles: Vec<_> = split_at_examples(text, threads)
+            .into_iter()
+            .map(|piece| {
+                s.spawn(move || {
+                    let mut c = WordCounts::new();
+                    for e in examples(piece) {
+                        c.add_text(e);
+                    }
+                    c
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("counting thread"))
+            .collect()
+    });
+    let mut total = WordCounts::new();
+    for c in shards {
+        total.merge(c);
+    }
+    total
+}
+
+/// Encodes every example followed by an end-of-text token, in parallel.
+/// Each thread caches the ids of the words it has seen.
+pub fn encode_parallel(tok: &BpeTokenizer, text: &str, threads: usize) -> Vec<u16> {
+    let eot = eot_id(tok) as u16;
+    let pieces = split_at_examples(text, threads * 4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<(usize, Vec<u16>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let (pieces, next) = (&pieces, &next);
+                s.spawn(move || {
+                    let mut cache: HashMap<&str, Vec<u16>> = HashMap::new();
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(piece) = pieces.get(i) else { break };
+                        let mut out = Vec::with_capacity(piece.len() / 3);
+                        for e in examples(piece) {
+                            for word in pretokenize(e) {
+                                let ids = cache.entry(word).or_insert_with(|| {
+                                    tok.encode(word).into_iter().map(|t| t as u16).collect()
+                                });
+                                out.extend_from_slice(ids);
+                            }
+                            out.push(eot);
+                        }
+                        done.push((i, out));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("encoding thread"))
+            .collect()
+    });
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().flat_map(|(_, t)| t).collect()
 }
 
 /// Draws training windows from a token stream.
@@ -653,5 +755,24 @@ mod tests {
             assert_eq!(c.n_embd / c.n_head, 64);
         }
         assert!(preset("huge", 4096).is_none());
+    }
+
+    #[test]
+    fn cached_parallel_encoding_matches_plain_encoding() {
+        let story = "Words: cat, hat\nStory: \nTom's cat sat.  \"Hi!\" said Tom, 42 times.\n\n";
+        let text: String = (0..50)
+            .map(|i| format!("{story}{}{EOT}\n", "x".repeat(i % 7)))
+            .collect();
+        let mut counts = WordCounts::new();
+        counts.add_text(&text.replace(EOT, ""));
+        let tok = ferron_text::train::train(&counts, 300, &[EOT]);
+        let eot = eot_id(&tok) as u16;
+        let want: Vec<u16> = examples(&text)
+            .flat_map(|e| tok.encode(e).into_iter().map(|t| t as u16).chain([eot]))
+            .collect();
+        for threads in [1, 3, 8] {
+            assert_eq!(encode_parallel(&tok, &text, threads), want);
+        }
+        assert_eq!(split_at_examples(&text, 7).concat(), text);
     }
 }
