@@ -11,7 +11,7 @@ pub(crate) const SIGNATURES: &[(&str, &[ArgKind])] = &[
     ("log_softmax_lanes", &[I32, I32, I32, I32, Ptr, Ptr, Ptr]),
     ("log_softmax_rows", &[I32, I32, I32, Ptr, Ptr, Ptr]),
     ("select_rows", &[I32, I32, Ptr, Ptr, Ptr]),
-    ("index_add_rows", &[I32, I32, Ptr, Ptr, Ptr, Ptr]),
+    ("index_add_rows", &[I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr]),
     ("sgemm_16x16", SGEMM),
     ("sgemm_16x32", SGEMM),
     ("sgemm_16x64", SGEMM),
@@ -21,7 +21,17 @@ pub(crate) const SIGNATURES: &[(&str, &[ArgKind])] = &[
     ("sgemm_64x16", SGEMM),
     ("sgemm_64x32", SGEMM),
     ("sgemm_64x64", SGEMM),
+    ("sgemm_64x128", SGEMM),
+    ("sgemm_128x64", SGEMM),
+    ("sgemm_128x128", SGEMM),
     ("fill", &[I32, F32, Ptr]),
+    ("attn_fwd_32", ATTN_FWD),
+    ("attn_fwd_64", ATTN_FWD),
+    ("attn_bwd_kv_32", ATTN_BWD_KV),
+    ("attn_bwd_kv_64", ATTN_BWD_KV),
+    ("attn_bwd_q_32", ATTN_BWD_Q),
+    ("attn_bwd_q_64", ATTN_BWD_Q),
+    ("attn_bwd_delta", &[I32, I32, Ptr, Ptr, Ptr]),
     (
         "gather",
         &[
@@ -84,3 +94,12 @@ const SGEMM: &[ArgKind] = &[
 const WINDOW: &[ArgKind] = &[
     I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, Ptr, Ptr,
 ];
+
+/// `attn_fwd_*`: tq, tk, d, scale, causal, Q, K, V, O, L.
+const ATTN_FWD: &[ArgKind] = &[I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr];
+/// `attn_bwd_kv_*`: tq, tk, d, scale, causal, Q, K, V, dO, L, D, dK, dV.
+const ATTN_BWD_KV: &[ArgKind] = &[
+    I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr,
+];
+/// `attn_bwd_q_*`: tq, tk, d, scale, causal, Q, K, V, dO, L, D, dQ.
+const ATTN_BWD_Q: &[ArgKind] = &[I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr];

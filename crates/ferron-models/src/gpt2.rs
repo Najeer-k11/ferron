@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::io;
 
 use ferron_autograd::{Var, no_grad};
-use ferron_nn::{LayerNorm, Linear, Module, causal_mask, scaled_dot_product_attention};
+use ferron_nn::{LayerNorm, Linear, Module, attention};
 use ferron_tensor::safetensors::SafeTensors;
 use ferron_tensor::{Rng, Tensor};
 
@@ -352,14 +352,9 @@ impl Gpt2 {
             .select_rows(ids)
             .reshape(&[batch, t, d])
             .add(&self.wpe.select_rows(&positions));
-        let mask = if past == 0 {
-            causal_mask(t)
-        } else {
-            offset_causal_mask(t, past)
-        };
         for (l, b) in self.blocks.iter().enumerate() {
             let layer_cache = cache.as_deref_mut().map(|c| &mut c.layers[l]);
-            x = x.add(&self.attention(b, &b.ln_1.forward(&x), &mask, layer_cache));
+            x = x.add(&self.attention(b, &b.ln_1.forward(&x), layer_cache));
             let h = b.c_fc.forward(&b.ln_2.forward(&x)).gelu();
             x = x.add(&b.mlp_proj.forward(&h));
         }
@@ -370,13 +365,7 @@ impl Gpt2 {
         self.ln_f.forward(&x)
     }
 
-    fn attention(
-        &self,
-        b: &Block,
-        x: &Var,
-        mask: &Tensor,
-        cache: Option<&mut Option<(Tensor, Tensor)>>,
-    ) -> Var {
+    fn attention(&self, b: &Block, x: &Var, cache: Option<&mut Option<(Tensor, Tensor)>>) -> Var {
         let s = x.shape();
         let (n, t, d) = (s[0], s[1], s[2]);
         let heads = self.config.n_head;
@@ -400,7 +389,9 @@ impl Gpt2 {
             v = Var::constant(v_all.clone());
             *slot = Some((k_all, v_all));
         }
-        let y = scaled_dot_product_attention(&q, &k, &v, Some(mask));
+        // Causal over the cached and new positions: the queries are the
+        // last t of them. Fused on a GPU; no mask tensor either way.
+        let y = attention(&q, &k, &v, true);
         b.attn_proj
             .forward(&y.permute(&[0, 2, 1, 3]).reshape(&[n, t, d]))
     }
@@ -490,20 +481,6 @@ impl KvCache {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-}
-
-/// `[t, past + t]` additive mask: new position `i` (absolute `past + i`)
-/// may attend to every cached position and to new positions `≤ i`.
-fn offset_causal_mask(t: usize, past: usize) -> Tensor {
-    let total = past + t;
-    let mut m = Tensor::zeros(&[t, total]);
-    let data = m.data_mut();
-    for i in 0..t {
-        for j in past + i + 1..total {
-            data[i * total + j] = -1e9;
-        }
-    }
-    m
 }
 
 /// Chooses a token from `logits` according to `sampling`.

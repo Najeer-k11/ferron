@@ -24,6 +24,38 @@ pub fn scaled_dot_product_attention(q: &Var, k: &Var, v: &Var, mask: Option<&Ten
     scores.softmax(-1).matmul(v)
 }
 
+/// Causal (or full) attention `softmax(Q·Kᵀ / √d)·V` as one operation,
+/// for `q` `[…, Tq, d]` and `k`, `v` `[…, Tk, d]` (same leading dims).
+///
+/// With `causal`, the queries are the last `Tq` of the `Tk` positions
+/// (all of them in training; the new ones when decoding with a key/value
+/// cache) and each sees only its own and earlier positions — no mask
+/// tensor needed. On a GPU this runs as fused kernels that never store the
+/// `[Tq, Tk]` scores (see [`Tensor::attention`]); elsewhere it is the same
+/// computation as [`scaled_dot_product_attention`] with a causal mask.
+pub fn attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Var {
+    let d = *q.shape().last().expect("attention inputs need dimensions");
+    let scale = 1.0 / (d as f32).sqrt();
+    let (out, lse) = q.value().attention(&k.value(), &v.value(), scale, causal);
+    Var::from_op(
+        "attention",
+        out,
+        vec![q.clone(), k.clone(), v.clone()],
+        move |g, p, out| {
+            let (dq, dk, dv) = p[0].value().attention_backward(
+                &p[1].value(),
+                &p[2].value(),
+                out,
+                &lse,
+                g,
+                scale,
+                causal,
+            );
+            vec![Some(dq), Some(dk), Some(dv)]
+        },
+    )
+}
+
 /// A `[t, t]` additive mask that stops position `i` from attending to any
 /// later position `j > i` (for autoregressive models).
 pub fn causal_mask(t: usize) -> Tensor {

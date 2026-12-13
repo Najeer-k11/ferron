@@ -246,6 +246,39 @@ pub enum DeviceOp<'a> {
         nchw: [usize; 4],
         window: Window2d,
     },
+    /// Scaled dot-product attention (see [`Tensor::attention`]): `q` holds
+    /// `bh` blocks of `[tq, d]`, `k` and `v` blocks of `[tk, d]`. With
+    /// `causal`, query `i` sees keys `j ≤ tk − tq + i`. Outputs the
+    /// attention output (`bh·tq·d`) and each row's log-sum-exp of scaled
+    /// scores (`bh·tq`).
+    Attention {
+        q: &'a DeviceBuffer,
+        k: &'a DeviceBuffer,
+        v: &'a DeviceBuffer,
+        bh: usize,
+        tq: usize,
+        tk: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+    },
+    /// Gradients of [`Attention`](DeviceOp::Attention) given its output
+    /// `out`, log-sum-exp `lse` and the output gradient `grad`. Outputs
+    /// `dq`, `dk`, `dv` (shaped like `q`, `k`, `v`).
+    AttentionBackward {
+        q: &'a DeviceBuffer,
+        k: &'a DeviceBuffer,
+        v: &'a DeviceBuffer,
+        out: &'a DeviceBuffer,
+        lse: &'a DeviceBuffer,
+        grad: &'a DeviceBuffer,
+        bh: usize,
+        tq: usize,
+        tk: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+    },
     /// One optimizer update; outputs the new parameter followed by the new
     /// state buffers (`rule.state_len()` of them).
     Step {

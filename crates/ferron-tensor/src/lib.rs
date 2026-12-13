@@ -14,6 +14,7 @@
 //! ```
 
 mod accel;
+mod attention;
 mod conv;
 pub mod device;
 mod display;

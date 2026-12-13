@@ -27,9 +27,9 @@ pub(crate) struct Operand {
 /// How one GEMM is launched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// Tile rows (16, 32 or 64).
+    /// Tile rows (16, 32, 64 or 128).
     pub bm: usize,
-    /// Tile columns (16, 32 or 64).
+    /// Tile columns (16, 32, 64 or 128).
     pub bn: usize,
     /// Blocks sharing each output tile, each over `k_chunk` of K.
     pub splits: usize,
@@ -39,6 +39,7 @@ pub(crate) struct Plan {
 /// The largest tile edge that a dimension of `d` fills reasonably.
 fn tile(d: usize) -> usize {
     match d {
+        96.. => 128,
         48.. => 64,
         24.. => 32,
         _ => 16,
@@ -47,10 +48,21 @@ fn tile(d: usize) -> usize {
 
 /// Chooses tiles to match the output shape, then splits K across blocks
 /// when there are too few output tiles to occupy `sms` multiprocessors.
+///
+/// Tiles with a 128 edge use the wide kernel (8×8 or 8×4 outputs per
+/// thread), whose other edge must be at least 64. Two of its blocks fit on
+/// a multiprocessor, against `BLOCKS_PER_SM` of the small-tile kernel.
 pub(crate) fn plan(m: usize, n: usize, k: usize, batch: usize, sms: usize) -> Plan {
-    let (bm, bn) = (tile(m), tile(n));
+    let (mut bm, mut bn) = (tile(m), tile(n));
+    if bm == 128 && bn < 64 {
+        bm = 64;
+    }
+    if bn == 128 && bm < 64 {
+        bn = 64;
+    }
+    let per_sm = if bm.max(bn) == 128 { 2 } else { BLOCKS_PER_SM };
     let blocks = batch * m.div_ceil(bm) * n.div_ceil(bn);
-    let target = BLOCKS_PER_SM * sms.max(1);
+    let target = per_sm * sms.max(1);
     let splits = if blocks >= target {
         1
     } else {
@@ -159,15 +171,24 @@ mod tests {
 
     #[test]
     fn plans_fit_the_shape() {
-        // Big square products: full tiles, no splitting.
+        // Big square products: the widest tiles, no splitting.
         assert_eq!(
             plan(1024, 1024, 1024, 1, 24),
             Plan {
-                bm: 64,
-                bn: 64,
+                bm: 128,
+                bn: 128,
                 splits: 1,
                 k_chunk: 1024
             }
+        );
+        // A 128 edge needs at least 64 on the other side.
+        assert_eq!(
+            (plan(1024, 40, 64, 1, 24).bm, plan(1024, 40, 64, 1, 24).bn),
+            (64, 32)
+        );
+        assert_eq!(
+            (plan(1024, 64, 64, 12, 24).bm, plan(1024, 64, 64, 12, 24).bn),
+            (128, 64)
         );
         // Thin output with a long K: small tiles and many K splits.
         let p = plan(64, 10, 784, 1, 24);

@@ -133,6 +133,7 @@ function_table!(Driver {
     device_get_attribute = "cuDeviceGetAttribute": fn(*mut c_int, c_int, CuDevice) -> CuResult;
     primary_ctx_retain = "cuDevicePrimaryCtxRetain": fn(*mut RawHandle, CuDevice) -> CuResult;
     primary_ctx_release = "cuDevicePrimaryCtxRelease_v2": fn(CuDevice) -> CuResult;
+    primary_ctx_set_flags = "cuDevicePrimaryCtxSetFlags_v2": fn(CuDevice, c_uint) -> CuResult;
     ctx_set_current = "cuCtxSetCurrent": fn(RawHandle) -> CuResult;
     ctx_synchronize = "cuCtxSynchronize": fn() -> CuResult;
     mem_alloc = "cuMemAlloc_v2": fn(*mut DevicePtr, usize) -> CuResult;
@@ -392,6 +393,23 @@ impl Api {
     }
 
     pub(crate) fn retain_primary_context(&self, dev: CuDevice) -> Result<Context, CudaError> {
+        // How the CPU waits for the GPU. The driver's default spins when
+        // there are more cores than contexts — one core at full clock for
+        // as long as the GPU is busy, which on a laptop heats the CPU as
+        // much as real work. Blocking sync sleeps until the GPU signals
+        // instead (a few microseconds more per wait). FERRON_CUDA_SPIN=1
+        // restores spinning.
+        const SCHED_SPIN: c_uint = 0x01;
+        const SCHED_BLOCKING_SYNC: c_uint = 0x04;
+        let spin = std::env::var("FERRON_CUDA_SPIN").is_ok_and(|v| v == "1");
+        let flags = if spin {
+            SCHED_SPIN
+        } else {
+            SCHED_BLOCKING_SYNC
+        };
+        // SAFETY: no pointers. Fails harmlessly if another user of the
+        // primary context already fixed different flags.
+        let _ = unsafe { (self.cu.primary_ctx_set_flags)(dev, flags) };
         let mut ctx = std::ptr::null_mut();
         // SAFETY: valid out-pointer.
         self.check("cuDevicePrimaryCtxRetain", unsafe {

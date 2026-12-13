@@ -1,7 +1,6 @@
 //! Loss functions. Each returns a scalar [`Var`] ready for `backward()`.
 
 use ferron_autograd::Var;
-use ferron_tensor::Tensor;
 
 /// Mean squared error, `mean((pred − target)²)`.
 pub fn mse_loss(pred: &Var, target: &Var) -> Var {
@@ -30,18 +29,29 @@ pub fn cross_entropy(logits: &Var, targets: &[usize]) -> Var {
         targets.len()
     );
 
-    let mut one_hot = Tensor::zeros(&[n, c]);
-    for (i, &t) in targets.iter().enumerate() {
+    for &t in targets {
         assert!(t < c, "target class {t} out of range for {c} classes");
-        one_hot.data_mut()[i * c + t] = 1.0;
     }
-    // Placed with the logits: uploaded once, then used forward and backward.
-    let one_hot = one_hot.to_device_of(&logits.value());
+    let picked: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| i * c + t)
+        .collect();
+    sum_picked_log_probs(logits, &picked).mul_scalar(-1.0 / n as f32)
+}
+
+/// `Σ log_softmax(logits)[k]` over flat positions `k = row · classes +
+/// target`. The targets' log-probabilities are gathered as one-element
+/// rows, so nothing of the size of the logits is built on the host (a
+/// one-hot matrix for a 16k vocabulary and 2k positions would be 134 MB per
+/// batch) and on a GPU the work stays there; the gradient scatters back.
+fn sum_picked_log_probs(logits: &Var, picked: &[usize]) -> Var {
+    let shape = logits.shape();
     logits
         .log_softmax(-1)
-        .mul(&Var::constant(one_hot))
+        .reshape(&[shape[0] * shape[1], 1])
+        .select_rows(picked)
         .sum()
-        .mul_scalar(-1.0 / n as f32)
 }
 
 /// [`cross_entropy`] averaged only over the rows whose target is not
@@ -65,22 +75,19 @@ pub fn cross_entropy_ignoring(logits: &Var, targets: &[usize], ignore: usize) ->
         "got {} targets for a batch of {n}",
         targets.len()
     );
-    let mut one_hot = Tensor::zeros(&[n, c]);
-    let mut kept = 0;
+    let mut picked = Vec::with_capacity(n);
     for (i, &t) in targets.iter().enumerate() {
         if t == ignore {
             continue;
         }
         assert!(t < c, "target class {t} out of range for {c} classes");
-        one_hot.data_mut()[i * c + t] = 1.0;
-        kept += 1;
+        picked.push(i * c + t);
     }
-    let one_hot = one_hot.to_device_of(&logits.value());
-    logits
-        .log_softmax(-1)
-        .mul(&Var::constant(one_hot))
-        .sum()
-        .mul_scalar(-1.0 / kept.max(1) as f32)
+    if picked.is_empty() {
+        // Zero, still connected to the graph (with zero gradients).
+        return logits.sum().mul_scalar(0.0);
+    }
+    sum_picked_log_probs(logits, &picked).mul_scalar(-1.0 / picked.len() as f32)
 }
 
 /// Binary cross-entropy between probabilities in `(0, 1)` (e.g. a sigmoid

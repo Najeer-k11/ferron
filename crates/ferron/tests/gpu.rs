@@ -283,6 +283,37 @@ fn row_gather_and_scatter_match_the_cpu() {
     check(dev, "empty select", &[&table], true, |t| {
         t[0].select_rows(&[])
     });
+    // A few indices into many one-element rows (how cross-entropy gathers
+    // one log-probability per position): work must follow the indices.
+    let picks = [99_999, 3, 50_000, 3, 0, 77_777];
+    let values = randn(&[picks.len(), 1], 82);
+    check(dev, "sparse index_add_rows", &[&values], true, |t| {
+        t[0].index_add_rows(&picks, 100_000)
+    });
+}
+
+#[test]
+fn cross_entropy_and_its_gradient_match_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    let logits = randn(&[6, 50], 83);
+    let targets = [3, 0, 49, 3, 17, 8];
+    let run = |x: Tensor| {
+        let v = Var::parameter(x);
+        let l = loss::cross_entropy(&v, &targets);
+        l.backward();
+        (l.value().clone(), v.grad().expect("gradient"))
+    };
+    let (l_cpu, g_cpu) = run(logits.clone());
+    let (l_gpu, g_gpu) = run(logits.to_device(dev));
+    assert!(l_gpu.is_on_device() && g_gpu.is_on_device());
+    assert_close(&l_gpu, &l_cpu, 1e-5, "loss");
+    assert_close(&g_gpu, &g_cpu, 1e-5, "gradient");
+    let ignoring = |x: Tensor| {
+        let v = Var::parameter(x);
+        loss::cross_entropy_ignoring(&v, &targets, 3).value().item()
+    };
+    let (a, b) = (ignoring(logits.clone()), ignoring(logits.to_device(dev)));
+    assert!((a - b).abs() < 1e-5, "{a} vs {b}");
 }
 
 #[test]
@@ -318,14 +349,16 @@ fn fused_log_softmax_matches_the_cpu() {
 fn every_gemm_tile_and_split_matches_the_cpu() {
     let Some(dev) = gpu() else { return };
     let mut seed = 1000;
-    // m and n pick 16-, 32- and 64-wide tiles; k = 700 forces split-K
+    // m and n pick 16-, 32-, 64- and 128-wide tiles (200 and 260 leave
+    // partial edge tiles; 128 next to a narrow edge falls back to 64);
+    // k = 700 forces split-K
     // whenever the output has few tiles, k = 9 never splits. Each product
     // runs plain, with A stored transposed and with B stored transposed;
     // batches are shared-B (one strided launch) and cross-broadcast
     // ([2, 1] × [3]: one launch per pair).
     let stored = |t: bool, r: usize, c: usize| if t { [c, r] } else { [r, c] };
-    for m in [5, 30, 70] {
-        for n in [7, 33, 100] {
+    for m in [5, 30, 70, 200] {
+        for n in [7, 33, 100, 260] {
             for k in [9, 700] {
                 for batch in [&[][..], &[3], &[2, 1]] {
                     for (ta, tb) in [(false, false), (true, false), (false, true)] {
@@ -728,4 +761,56 @@ fn trains_on_the_gpu_without_leaving_it() {
     let (up, down) = step_traffic.unwrap();
     assert_eq!(down, 0, "a training step downloaded data");
     assert!(up <= 1, "a training step uploaded {up} tensors");
+}
+
+#[test]
+fn fused_attention_matches_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    // (batch·heads, tq, tk, head size, causal): tiles that do not divide
+    // the lengths, a key/value-cache offset (tq < tk), single-token
+    // decoding, head sizes below, between and at the kernel sizes.
+    let cases = [
+        (3, 70, 70, 64, true),
+        (2, 33, 33, 16, true),
+        (2, 5, 77, 40, true),
+        (4, 1, 130, 64, true),
+        (2, 45, 61, 64, false),
+        (1, 130, 130, 32, true),
+    ];
+    for (i, &(bh, tq, tk, d, causal)) in cases.iter().enumerate() {
+        let seed = 900 + 10 * i as u64;
+        let (q, k, v) = (
+            randn(&[bh, tq, d], seed),
+            randn(&[bh, tk, d], seed + 1),
+            randn(&[bh, tk, d], seed + 2),
+        );
+        let grad = randn(&[bh, tq, d], seed + 3);
+        let scale = 1.0 / (d as f32).sqrt();
+        let what = format!("attention bh {bh} tq {tq} tk {tk} d {d} causal {causal}");
+        let (out, lse) = q.attention(&k, &v, scale, causal);
+        let (gq, gk, gv) = (q.to_device(dev), k.to_device(dev), v.to_device(dev));
+        let (g_out, g_lse) = gq.attention(&gk, &gv, scale, causal);
+        assert!(g_out.is_on_device() && g_lse.is_on_device(), "{what}");
+        assert_close(&g_out, &out, 1e-4, &format!("{what}: output"));
+        assert_close(&g_lse, &lse, 1e-4, &format!("{what}: log-sum-exp"));
+
+        let want = q.attention_backward(&k, &v, &out, &lse, &grad, scale, causal);
+        let got = gq.attention_backward(
+            &gk,
+            &gv,
+            &g_out,
+            &g_lse,
+            &grad.to_device(dev),
+            scale,
+            causal,
+        );
+        for (name, g, w) in [
+            ("dq", &got.0, &want.0),
+            ("dk", &got.1, &want.1),
+            ("dv", &got.2, &want.2),
+        ] {
+            assert!(g.is_on_device(), "{what}: {name} left the GPU");
+            assert_close(g, w, 1e-3, &format!("{what}: {name}"));
+        }
+    }
 }

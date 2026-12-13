@@ -258,9 +258,127 @@ impl Device {
                     .collect::<Result<Vec<_>>>()?;
                 return self.step(rule, self.buffer(param)?, self.buffer(grad)?, &state, len);
             }
+            DeviceOp::Attention {
+                q,
+                k,
+                v,
+                bh,
+                tq,
+                tk,
+                d,
+                scale,
+                causal,
+            } => {
+                let geometry = (bh, tq, tk, d, scale, causal);
+                let bufs = [self.buffer(q)?, self.buffer(k)?, self.buffer(v)?];
+                return self.attention(geometry, bufs, None);
+            }
+            DeviceOp::AttentionBackward {
+                q,
+                k,
+                v,
+                out,
+                lse,
+                grad,
+                bh,
+                tq,
+                tk,
+                d,
+                scale,
+                causal,
+            } => {
+                let geometry = (bh, tq, tk, d, scale, causal);
+                let bufs = [self.buffer(q)?, self.buffer(k)?, self.buffer(v)?];
+                let saved = [self.buffer(out)?, self.buffer(lse)?, self.buffer(grad)?];
+                return self.attention(geometry, bufs, Some(saved));
+            }
             _ => return Err(Fail::Unsupported),
         };
         Ok(vec![out])
+    }
+
+    /// Fused attention: forward (`[O, L]`) or, given `[O, L, dO]`, backward
+    /// (`[dQ, dK, dV]`). Head sizes up to 64 only; larger ones decline and
+    /// run as separate operations.
+    #[allow(clippy::type_complexity)]
+    fn attention(
+        &self,
+        (bh, tq, tk, d, scale, causal): (usize, usize, usize, usize, f32, bool),
+        [q, k, v]: [&Buffer; 3],
+        backward: Option<[&Buffer; 3]>,
+    ) -> Result<Vec<Buffer>> {
+        let dm = match d {
+            1..=32 => 32,
+            33..=64 => 64,
+            _ => return Err(Fail::Unsupported),
+        };
+        let blocks =
+            |n: usize, tile: usize| u32::try_from(n.div_ceil(tile)).map_err(|_| Fail::Unsupported);
+        let heads = u32::try_from(bh)
+            .ok()
+            .filter(|&h| h as usize <= 65535)
+            .ok_or(Fail::Unsupported)?;
+        // Every index the kernels form must fit in 32 bits.
+        int(bh * tq.max(tk) * d)?;
+        let head = [
+            int(tq)?,
+            int(tk)?,
+            int(d)?,
+            f(scale),
+            int(usize::from(causal))?,
+        ];
+        match backward {
+            None => {
+                let out = Buffer::alloc(self, bh * tq * d)?;
+                let lse = Buffer::alloc(self, bh * tq)?;
+                let mut args = head.to_vec();
+                args.extend([q.arg(), k.arg(), v.arg(), out.arg(), lse.arg()]);
+                self.launch(
+                    &format!("attn_fwd_{dm}"),
+                    (blocks(tq, 64)?, heads, 1),
+                    (256, 1, 1),
+                    &args,
+                )?;
+                Ok(vec![out, lse])
+            }
+            Some([out, lse, grad]) => {
+                let delta = Buffer::alloc(self, bh * tq)?;
+                let rows = [int(bh * tq)?, int(d)?, out.arg(), grad.arg(), delta.arg()];
+                self.launch_n("attn_bwd_delta", bh * tq, &rows)?;
+                let saved = [
+                    q.arg(),
+                    k.arg(),
+                    v.arg(),
+                    grad.arg(),
+                    lse.arg(),
+                    delta.arg(),
+                ];
+                let (dq, dk, dv) = (
+                    Buffer::alloc(self, bh * tq * d)?,
+                    Buffer::alloc(self, bh * tk * d)?,
+                    Buffer::alloc(self, bh * tk * d)?,
+                );
+                let mut args = head.to_vec();
+                args.extend(saved);
+                args.extend([dk.arg(), dv.arg()]);
+                self.launch(
+                    &format!("attn_bwd_kv_{dm}"),
+                    (blocks(tk, 32)?, heads, 1),
+                    (256, 1, 1),
+                    &args,
+                )?;
+                let mut args = head.to_vec();
+                args.extend(saved);
+                args.push(dq.arg());
+                self.launch(
+                    &format!("attn_bwd_q_{dm}"),
+                    (blocks(tq, 32)?, heads, 1),
+                    (256, 1, 1),
+                    &args,
+                )?;
+                Ok(vec![dq, dk, dv])
+            }
+        }
     }
 
     /// One thread per element, in blocks of 256.
@@ -424,32 +542,36 @@ impl Device {
         if out.len() == 0 || indices.is_empty() {
             return Ok(out);
         }
-        // Group the source rows by destination (a counting sort, stable so
-        // each destination sums its rows in their original order).
-        let mut offsets = vec![0usize; rows + 1];
-        for &i in indices {
-            offsets[i + 1] += 1;
+        // Group the source rows by destination: a stable sort, so each
+        // destination sums its rows in their original order. Only touched
+        // destinations get an entry, so this costs O(k log k) for k indices
+        // however many rows the output has.
+        let mut order: Vec<usize> = (0..indices.len()).collect();
+        order.sort_by_key(|&src_row| indices[src_row]);
+        let mut dests = Vec::new();
+        let mut offsets = Vec::new();
+        for (j, &src_row) in order.iter().enumerate() {
+            let d = indices[src_row];
+            if dests.last() != Some(&d) {
+                dests.push(d);
+                offsets.push(j);
+            }
         }
-        for r in 0..rows {
-            offsets[r + 1] += offsets[r];
-        }
-        let mut next = offsets.clone();
-        let mut order = vec![0usize; indices.len()];
-        for (src_row, &i) in indices.iter().enumerate() {
-            order[next[i]] = src_row;
-            next[i] += 1;
-        }
+        offsets.push(order.len());
+        let touched = dests.len();
+        let dests = Buffer::upload_i32(self, dests)?.ok_or(Fail::Unsupported)?;
         let offsets = Buffer::upload_i32(self, offsets)?.ok_or(Fail::Unsupported)?;
         let order = Buffer::upload_i32(self, order)?.ok_or(Fail::Unsupported)?;
         let args = [
-            int(rows)?,
+            int(touched)?,
             int(row)?,
+            dests.arg(),
             offsets.arg(),
             order.arg(),
             src.arg(),
             out.arg(),
         ];
-        self.launch_n("index_add_rows", rows * row, &args)?;
+        self.launch_n("index_add_rows", touched * row, &args)?;
         Ok(out)
     }
 

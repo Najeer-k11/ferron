@@ -18,8 +18,8 @@ pub mod serialize;
 
 pub use activation::{GELU, ReLU, Sigmoid, Tanh};
 pub use attention::{
-    MultiHeadAttention, TransformerBlock, TransformerDecoderBlock, causal_mask, padding_mask,
-    scaled_dot_product_attention,
+    MultiHeadAttention, TransformerBlock, TransformerDecoderBlock, attention, causal_mask,
+    padding_mask, scaled_dot_product_attention,
 };
 pub use conv::{AvgPool2d, Conv2d, Flatten, MaxPool2d};
 pub use linear::Linear;
