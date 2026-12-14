@@ -1,0 +1,80 @@
+{
+  "name": "ferron-coder",
+  "displayName": "Ferron Coder",
+  "description": "Inline Dart completions from a small model trained on your own code, running locally with Ferron.",
+  "version": "0.1.0",
+  "publisher": "ferron",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:dart"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "ferronCoder.toggle",
+        "title": "Ferron Coder: Toggle Completions"
+      },
+      {
+        "command": "ferronCoder.checkServer",
+        "title": "Ferron Coder: Check Server"
+      }
+    ],
+    "configuration": {
+      "title": "Ferron Coder",
+      "properties": {
+        "ferronCoder.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline completions."
+        },
+        "ferronCoder.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8737",
+          "description": "The completion server (the coder `serve` binary). Must be on this machine."
+        },
+        "ferronCoder.languages": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["dart"],
+          "description": "Language ids to complete (reload the window after changing)."
+        },
+        "ferronCoder.maxLines": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Lines of code per suggestion."
+        },
+        "ferronCoder.debounceMs": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 0,
+          "description": "Pause in typing before asking for a completion, in milliseconds."
+        },
+        "ferronCoder.minConfidence": {
+          "type": "number",
+          "default": -2.5,
+          "description": "Hide suggestions whose mean token log-probability is below this (0 = certain; lower shows more, less likely suggestions)."
+        },
+        "ferronCoder.serverCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Optional: a shell command that starts the server, run when no server answers (e.g. `target/release/serve --quiet`). Stopped when VS Code closes."
+        },
+        "ferronCoder.serverCwd": {
+          "type": "string",
+          "default": "",
+          "description": "Working directory for serverCommand (the Ferron repository, where runs/ and data/ live)."
+        }
+      }
+    }
+  }
+}

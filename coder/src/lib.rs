@@ -19,6 +19,7 @@
 //! the same layout, so the model knows which file it is in.
 
 pub mod corpus;
+pub mod server;
 
 use std::path::{Path, PathBuf};
 
@@ -96,7 +97,7 @@ pub const PRESETS: &str = "tiny, small, base";
 // ---------------------------------------------------------------------------
 
 /// How much to complete.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompleteOptions {
     /// At most this many new tokens.
     pub max_tokens: usize,
@@ -327,6 +328,87 @@ fn cut_lines(text: &str, lines: usize) -> String {
         }
     }
     text.trim_end_matches([' ', '\t']).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Loading a trained model
+// ---------------------------------------------------------------------------
+
+/// Where trained weights are looked for, best first: the fine-tuned
+/// model, then the pretrained one, then the latest pretraining checkpoint.
+pub const DEFAULT_WEIGHTS: [&str; 3] = [
+    "runs/coder-small-mine/best.safetensors",
+    "runs/coder-small/best.safetensors",
+    "runs/coder-small/model.safetensors",
+];
+
+/// A trained model ready to complete code.
+pub struct Engine {
+    pub model: Gpt2,
+    pub completer: Completer,
+    /// The weights file and where the model runs, for messages.
+    pub description: String,
+    /// Keeps the GPU alive while the model lives there.
+    _device: Option<ferron_cuda::Device>,
+}
+
+impl Engine {
+    /// Loads `weights` (or the first of [`DEFAULT_WEIGHTS`] that exists)
+    /// and the tokenizer from `data_dir`, on the GPU when `gpu`.
+    pub fn load(weights: Option<&str>, data_dir: &str, gpu: bool) -> Result<Self, String> {
+        let weights = match weights {
+            Some(w) => w.to_string(),
+            None => DEFAULT_WEIGHTS
+                .iter()
+                .find(|p| Path::new(p).exists())
+                .ok_or_else(|| {
+                    format!(
+                        "no trained weights found (looked for {}); train first or pass --weights",
+                        DEFAULT_WEIGHTS.join(", ")
+                    )
+                })?
+                .to_string(),
+        };
+        let file = ferron_tensor::safetensors::SafeTensors::read(&weights)
+            .map_err(|e| format!("{weights}: {e}"))?;
+        let model = Gpt2::from_safetensors(&file).map_err(|e| format!("{weights}: {e}"))?;
+        let paths = DataPaths::new(data_dir);
+        let tok = load_tokenizer(&paths.tokenizer)
+            .map_err(|e| format!("{}: {e}", paths.tokenizer.display()))?;
+        if tok.vocab_size() != model.config().vocab_size {
+            return Err(format!(
+                "{weights} has a {}-token vocabulary but the tokenizer in {data_dir} has {}",
+                model.config().vocab_size,
+                tok.vocab_size()
+            ));
+        }
+        let device = if gpu {
+            let d = ferron_cuda::Device::new(0).map_err(|e| format!("no CUDA GPU: {e}"))?;
+            ferron_nn::Module::to_device(&model, &d);
+            Some(d)
+        } else {
+            None
+        };
+        let params: usize = ferron_nn::Module::parameters(&model)
+            .iter()
+            .map(|p| p.value().numel())
+            .sum();
+        Ok(Self {
+            model,
+            completer: Completer::new(tok),
+            description: format!(
+                "{weights} ({:.1}M parameters, {})",
+                params as f64 / 1e6,
+                if gpu { "GPU" } else { "CPU" }
+            ),
+            _device: device,
+        })
+    }
+
+    /// Completes the code `before` the cursor in the file at `path`.
+    pub fn complete(&self, path: &str, before: &str, opts: CompleteOptions) -> Completion {
+        self.completer.complete(&self.model, path, before, opts)
+    }
 }
 
 /// Loads a tokenizer saved by `prepare`, with the end-of-text token.
