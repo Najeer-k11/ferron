@@ -2,15 +2,24 @@
 //! small GPT (width 384, 6 heads, 1024-token context, 16k vocabulary,
 //! batch 2), forward and backward, including transposed operands.
 //!
-//! cargo run --release --example bench_gemm_shapes
+//! cargo run --release --example bench_gemm_shapes [-- --bf16]
+//!
+//! `--bf16` runs the products on the BF16 tensor cores
+//! (`Device::set_matmul_precision`).
 
 use std::time::Instant;
 
-use ferron::cuda::Device;
+use ferron::cuda::{Device, MatmulPrecision};
 use ferron::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = Device::new(0)?;
+    if std::env::args().any(|a| a == "--bf16") {
+        assert!(
+            gpu.set_matmul_precision(MatmulPrecision::Bf16),
+            "this GPU has no BF16 tensor cores"
+        );
+    }
     let mut rng = Rng::new(0);
     let mut rand = |shape: &[usize]| Tensor::randn(shape, 0.0, 1.0, &mut rng).to_device(&gpu);
     // (label, A shape, B shape, how): "nn" = A·B, "nt" = A·Bᵀ, "tn" = Aᵀ·B.
@@ -27,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("attn values p·v", &[12, 1024, 1024], &[12, 1024, 64], "nn"),
         ("attn grad   pᵀ·g", &[12, 1024, 1024], &[12, 1024, 64], "tn"),
     ];
-    println!("{gpu:?}\n");
+    println!("{gpu:?}, {:?} matmul\n", gpu.matmul_precision());
     let (mut total_flops, mut total_secs) = (0.0, 0.0);
     for (label, sa, sb, how) in cases {
         let (a, b) = (rand(sa), rand(sb));

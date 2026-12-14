@@ -2,7 +2,7 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-use crate::device::{BinaryOp, UnaryOp};
+use crate::device::{BinaryOp, DeviceOp, UnaryOp, placement};
 use crate::shape::{broadcast_shape, broadcast_strides, for_each_run2, numel};
 use crate::storage;
 use crate::tensor::Tensor;
@@ -197,6 +197,84 @@ impl Tensor {
     }
 }
 
+impl Tensor {
+    /// `gelu(self + bias)` with `bias` (the size of the last dimension)
+    /// broadcast over the rows: a linear layer's bias add and GELU as one
+    /// pass over the activations.
+    ///
+    /// # Panics
+    /// If `self` has no dimensions or `bias` is not `[last dimension]`.
+    pub fn bias_gelu(&self, bias: &Tensor) -> Tensor {
+        let (rows, dim) = bias_geometry(self, bias);
+        self.device_bias_gelu(bias, None, rows, dim)
+            .unwrap_or_else(|| {
+                let b = bias.data();
+                let x = self.data();
+                let out = (0..rows * dim).map(|i| gelu(x[i] + b[i % dim])).collect();
+                Tensor::new(out, self.shape())
+            })
+    }
+
+    /// Gradients `(dx, dbias)` of [`bias_gelu`](Self::bias_gelu) at input
+    /// `self`, given the output gradient `grad`.
+    pub fn bias_gelu_backward(&self, bias: &Tensor, grad: &Tensor) -> (Tensor, Tensor) {
+        let (rows, dim) = bias_geometry(self, bias);
+        assert_eq!(
+            grad.shape(),
+            self.shape(),
+            "bias_gelu_backward: gradient shape"
+        );
+        let dx = self
+            .device_bias_gelu(bias, Some(grad), rows, dim)
+            .unwrap_or_else(|| {
+                let (x, b, g) = (self.data(), bias.data(), grad.data());
+                let out = (0..rows * dim)
+                    .map(|i| g[i] * gelu_grad(x[i] + b[i % dim]))
+                    .collect();
+                Tensor::new(out, self.shape())
+            });
+        let db = dx.sum_to_shape(&[dim]);
+        (dx, db)
+    }
+
+    fn device_bias_gelu(
+        &self,
+        bias: &Tensor,
+        grad: Option<&Tensor>,
+        rows: usize,
+        dim: usize,
+    ) -> Option<Tensor> {
+        if rows * dim == 0 {
+            return None;
+        }
+        let mut all = vec![self, bias];
+        all.extend(grad);
+        let backend = placement(&all)?;
+        let (x, b) = (self.buffer_on(&*backend)?, bias.buffer_on(&*backend)?);
+        let g = match grad {
+            Some(g) => Some(g.buffer_on(&*backend)?),
+            None => None,
+        };
+        let op = DeviceOp::BiasGelu {
+            x: &x,
+            bias: &b,
+            grad: g.as_ref(),
+            rows,
+            dim,
+        };
+        Tensor::run1(backend, &op, self.shape().to_vec())
+    }
+}
+
+fn bias_geometry(x: &Tensor, bias: &Tensor) -> (usize, usize) {
+    let dim = *x
+        .shape()
+        .last()
+        .expect("bias_gelu needs at least one dimension");
+    assert_eq!(bias.shape(), [dim], "bias_gelu: bias must be [{dim}]");
+    (x.numel() / dim.max(1), dim)
+}
+
 /// √(2/π), for the tanh approximation of GELU.
 const GELU_C: f32 = 0.797_884_6;
 const GELU_A: f32 = 0.044_715;
@@ -265,5 +343,50 @@ impl Neg for &Tensor {
     type Output = Tensor;
     fn neg(self) -> Tensor {
         Tensor::neg(self)
+    }
+}
+
+#[cfg(test)]
+mod bias_gelu_tests {
+    use crate::{Rng, Tensor};
+
+    #[test]
+    fn fused_bias_gelu_matches_its_parts_and_finite_differences() {
+        let mut rng = Rng::new(5);
+        let x = Tensor::randn(&[2, 3, 4], 0.0, 2.0, &mut rng);
+        let b = Tensor::randn(&[4], 0.0, 1.0, &mut rng);
+        let g = Tensor::randn(&[2, 3, 4], 0.0, 1.0, &mut rng);
+        let y = x.bias_gelu(&b);
+        let z = x.add(&b);
+        for (a, w) in y.data().iter().zip(z.gelu().data()) {
+            assert!((a - w).abs() < 1e-6);
+        }
+        let (dx, db) = x.bias_gelu_backward(&b, &g);
+        let want_dx = g.gelu_backward(&z);
+        for (a, w) in dx.data().iter().zip(want_dx.data()) {
+            assert!((a - w).abs() < 1e-6);
+        }
+        // d/dbᵢ Σ g ∘ gelu(x + b), numerically.
+        let loss = |b: &Tensor| -> f64 {
+            let y = x.bias_gelu(b);
+            y.data()
+                .iter()
+                .zip(g.data())
+                .map(|(a, w)| f64::from(a * w))
+                .sum()
+        };
+        for i in 0..4 {
+            let bump = |d: f32| {
+                let mut v = b.data().to_vec();
+                v[i] += d;
+                loss(&Tensor::new(v, &[4]))
+            };
+            let numeric = (bump(1e-2) - bump(-1e-2)) / 2e-2;
+            let a = f64::from(db.data()[i]);
+            assert!(
+                (a - numeric).abs() < 3e-3 * (1.0 + numeric.abs()),
+                "db[{i}]: {a} vs {numeric}"
+            );
+        }
     }
 }

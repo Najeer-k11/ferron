@@ -63,9 +63,20 @@ impl Linear {
     }
 }
 
+impl Linear {
+    /// `gelu(self.forward(input))`, with the bias add fused into the GELU.
+    pub fn forward_gelu(&self, input: &Var) -> Var {
+        let y = flat_matmul(input, &self.weight, false);
+        match &self.bias {
+            Some(b) => crate::bias_gelu(&y, b),
+            None => y.gelu(),
+        }
+    }
+}
+
 impl Module for Linear {
     fn forward(&self, input: &Var) -> Var {
-        let y = input.matmul(&self.weight);
+        let y = flat_matmul(input, &self.weight, false);
         match &self.bias {
             Some(b) => y.add(b),
             None => y,
@@ -76,5 +87,31 @@ impl Module for Linear {
         std::iter::once(self.weight.clone())
             .chain(self.bias.clone())
             .collect()
+    }
+}
+
+/// `x · W` (or `x · Wᵀ` with `transposed`) for `x` `[…, k]` and a 2-d `W`,
+/// with the leading dimensions of `x` flattened into one: a single matrix
+/// product whose weight gradient is one product too, rather than one per
+/// leading index followed by a sum.
+pub fn flat_matmul(x: &Var, w: &Var, transposed: bool) -> Var {
+    let shape = x.shape();
+    let k = *shape.last().expect("matmul input needs dimensions");
+    let flat = if shape.len() > 2 {
+        x.reshape(&[shape[..shape.len() - 1].iter().product(), k])
+    } else {
+        x.clone()
+    };
+    let y = if transposed {
+        flat.matmul_nt(w)
+    } else {
+        flat.matmul(w)
+    };
+    if shape.len() > 2 {
+        let mut out = shape[..shape.len() - 1].to_vec();
+        out.push(y.shape()[1]);
+        y.reshape(&out)
+    } else {
+        y
     }
 }

@@ -34,6 +34,8 @@ pub(crate) struct Plan {
     /// Blocks sharing each output tile, each over `k_chunk` of K.
     pub splits: usize,
     pub k_chunk: usize,
+    /// Run on the BF16 tensor cores (`bgemm_*`) instead of FP32 (`sgemm_*`).
+    pub tensor_cores: bool,
 }
 
 /// The largest tile edge that a dimension of `d` fills reasonably.
@@ -52,15 +54,24 @@ fn tile(d: usize) -> usize {
 /// Tiles with a 128 edge use the wide kernel (8×8 or 8×4 outputs per
 /// thread), whose other edge must be at least 64. Two of its blocks fit on
 /// a multiprocessor, against `BLOCKS_PER_SM` of the small-tile kernel.
-pub(crate) fn plan(m: usize, n: usize, k: usize, batch: usize, sms: usize) -> Plan {
+///
+/// With `bf16` (tensor cores allowed), outputs at least 48 on each side
+/// use the tensor-core kernel with 64- or 128-wide tiles; smaller products
+/// stay in FP32, where they cost little anyway.
+pub(crate) fn plan(m: usize, n: usize, k: usize, batch: usize, sms: usize, bf16: bool) -> Plan {
     let (mut bm, mut bn) = (tile(m), tile(n));
+    let tensor_cores = bf16 && bm >= 64 && bn >= 64;
     if bm == 128 && bn < 64 {
         bm = 64;
     }
     if bn == 128 && bm < 64 {
         bn = 64;
     }
-    let per_sm = if bm.max(bn) == 128 { 2 } else { BLOCKS_PER_SM };
+    let per_sm = if bm.max(bn) == 128 || tensor_cores {
+        2
+    } else {
+        BLOCKS_PER_SM
+    };
     let blocks = batch * m.div_ceil(bm) * n.div_ceil(bn);
     let target = per_sm * sms.max(1);
     let splits = if blocks >= target {
@@ -74,6 +85,7 @@ pub(crate) fn plan(m: usize, n: usize, k: usize, batch: usize, sms: usize) -> Pl
         bn,
         splits: k.div_ceil(k_chunk.max(1)).max(1),
         k_chunk,
+        tensor_cores,
     }
 }
 
@@ -102,7 +114,8 @@ impl Device {
             self.bind()?.zero(c, batch * m * n)?;
             return Ok(true);
         }
-        let p = plan(m, n, k, batch, self.multiprocessors().max(1) as usize);
+        let bf16 = self.matmul_precision() == crate::MatmulPrecision::Bf16;
+        let p = plan(m, n, k, batch, self.multiprocessors().max(1) as usize, bf16);
         let grid_y = m.div_ceil(p.bm);
         let fits = [
             m, n, k, a.row, a.col, a.batch, b.row, b.col, b.batch, p.k_chunk,
@@ -115,7 +128,8 @@ impl Device {
         if !fits {
             return Ok(false);
         }
-        let kernel = format!("sgemm_{}x{}", p.bm, p.bn);
+        let family = if p.tensor_cores { "bgemm" } else { "sgemm" };
+        let kernel = format!("{family}_{}x{}", p.bm, p.bn);
         let per_launch = (MAX_GRID_YZ / p.splits).max(1);
         let addr = |base: DevicePtr, elems: usize| base + 4 * elems as u64;
         for first in (0..batch).step_by(per_launch) {
@@ -173,35 +187,49 @@ mod tests {
     fn plans_fit_the_shape() {
         // Big square products: the widest tiles, no splitting.
         assert_eq!(
-            plan(1024, 1024, 1024, 1, 24),
+            plan(1024, 1024, 1024, 1, 24, false),
             Plan {
                 bm: 128,
                 bn: 128,
                 splits: 1,
-                k_chunk: 1024
+                k_chunk: 1024,
+                tensor_cores: false,
             }
         );
         // A 128 edge needs at least 64 on the other side.
         assert_eq!(
-            (plan(1024, 40, 64, 1, 24).bm, plan(1024, 40, 64, 1, 24).bn),
+            (
+                plan(1024, 40, 64, 1, 24, false).bm,
+                plan(1024, 40, 64, 1, 24, false).bn
+            ),
             (64, 32)
         );
         assert_eq!(
-            (plan(1024, 64, 64, 12, 24).bm, plan(1024, 64, 64, 12, 24).bn),
+            (
+                plan(1024, 64, 64, 12, 24, false).bm,
+                plan(1024, 64, 64, 12, 24, false).bn
+            ),
             (128, 64)
         );
         // Thin output with a long K: small tiles and many K splits.
-        let p = plan(64, 10, 784, 1, 24);
+        let p = plan(64, 10, 784, 1, 24, false);
         assert_eq!((p.bm, p.bn), (64, 16));
         assert!(p.splits >= 16, "{p:?}");
         assert!(p.splits * p.k_chunk >= 784 && (p.splits - 1) * p.k_chunk < 784);
         assert_eq!(p.k_chunk % TK, 0);
         // Wide, short products: rectangular tiles.
         assert_eq!(
-            (plan(8, 784, 9, 64, 24).bm, plan(8, 784, 9, 64, 24).bn),
+            (
+                plan(8, 784, 9, 64, 24, false).bm,
+                plan(8, 784, 9, 64, 24, false).bn
+            ),
             (16, 64)
         );
+        // Tensor cores only for outputs at least 48 wide on both sides.
+        assert!(plan(1024, 1024, 1024, 1, 24, true).tensor_cores);
+        assert!(plan(64, 48, 64, 1, 24, true).tensor_cores);
+        assert!(!plan(1024, 40, 64, 1, 24, true).tensor_cores);
         // K too short to split.
-        assert_eq!(plan(10, 10, 20, 1, 24).splits, 1);
+        assert_eq!(plan(10, 10, 20, 1, 24, false).splits, 1);
     }
 }

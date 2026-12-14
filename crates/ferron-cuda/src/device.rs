@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::CudaError;
@@ -10,6 +11,16 @@ use crate::sys::{
 
 /// A `(major, minor)` version or compute capability.
 pub type Version = (i32, i32);
+
+/// How matrix products are computed; see [`Device::set_matmul_precision`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatmulPrecision {
+    /// Full FP32 arithmetic (the default).
+    #[default]
+    Fp32,
+    /// bfloat16 inputs on the tensor cores, FP32 accumulation.
+    Bf16,
+}
 
 /// A CUDA GPU with Ferron's kernels compiled and loaded.
 ///
@@ -48,6 +59,8 @@ struct Inner {
     total_memory: usize,
     compute_capability: Version,
     multiprocessors: i32,
+    /// Matrix products use BF16 tensor cores (see `set_matmul_precision`).
+    matmul_bf16: AtomicBool,
 }
 
 impl Drop for Inner {
@@ -138,6 +151,7 @@ impl Device {
                 total_memory,
                 compute_capability,
                 multiprocessors,
+                matmul_bf16: AtomicBool::new(false),
             };
             for &(kernel, signature) in SIGNATURES {
                 let f = api.function(&inner.module, kernel)?;
@@ -221,6 +235,32 @@ impl Device {
     /// Number of streaming multiprocessors.
     pub fn multiprocessors(&self) -> i32 {
         self.inner.multiprocessors
+    }
+
+    /// Chooses how matrix products of FP32 tensors on this device are
+    /// computed (all handles to the device share the setting). With
+    /// [`MatmulPrecision::Bf16`] the operands are rounded to bfloat16 and
+    /// multiplied on the tensor cores with FP32 accumulation: several
+    /// times faster, at about three significant digits per input — the
+    /// usual trade in mixed-precision training (PyTorch's
+    /// `set_float32_matmul_precision("medium")`). Returns `false`, leaving
+    /// FP32, if the GPU has no BF16 tensor cores (compute capability < 8.0).
+    pub fn set_matmul_precision(&self, precision: MatmulPrecision) -> bool {
+        let bf16 = precision == MatmulPrecision::Bf16;
+        if bf16 && self.inner.compute_capability.0 < 8 {
+            return false;
+        }
+        self.inner.matmul_bf16.store(bf16, Ordering::Relaxed);
+        true
+    }
+
+    /// The current [`set_matmul_precision`](Self::set_matmul_precision).
+    pub fn matmul_precision(&self) -> MatmulPrecision {
+        if self.inner.matmul_bf16.load(Ordering::Relaxed) {
+            MatmulPrecision::Bf16
+        } else {
+            MatmulPrecision::Fp32
+        }
     }
 
     /// Blocks until all queued GPU work has finished (and surfaces any

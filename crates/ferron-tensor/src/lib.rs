@@ -23,6 +23,7 @@ pub mod io;
 mod join;
 pub mod json;
 pub mod linalg;
+mod norm;
 mod ops;
 mod parallel;
 mod rng;

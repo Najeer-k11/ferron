@@ -228,6 +228,150 @@ fn log_sum_exp(x: &Tensor) -> Tensor {
     x.sub(&max).exp().sum_axis(-1, true).ln().add(&max)
 }
 
+/// `(n, t, width)` of a packed `[n, t, 3·heads·d]` projection.
+fn packed_geometry(qkv: &Tensor, heads: usize) -> (usize, usize, usize) {
+    let s = qkv.shape();
+    assert!(
+        s.len() == 3 && heads > 0 && s[2].is_multiple_of(3 * heads),
+        "packed attention: qkv {s:?} must be [n, t, 3·heads·d] with {heads} heads"
+    );
+    (s[0], s[1], s[2] / 3)
+}
+
+impl Tensor {
+    /// Attention straight from a packed projection `self` = `[n, t, 3·D]`
+    /// holding Q, K and V side by side, each split into `heads` heads of
+    /// `D / heads` (as GPT-style models compute them in one product).
+    /// Returns the heads' outputs side by side, `[n, t, D]`, and the
+    /// log-sum-exp `[n, heads, t]`. The same as splitting, permuting to
+    /// `[n, heads, t, d]`, [`attention`](Self::attention) and merging back,
+    /// but a backend can read and write the packed layout in place.
+    pub fn packed_attention(&self, heads: usize, scale: f32, causal: bool) -> (Tensor, Tensor) {
+        let (n, t, width) = packed_geometry(self, heads);
+        if n * t * width > 0
+            && let Some(mut out) = self.device_packed_attention(None, heads, scale, causal)
+        {
+            let lse = out.pop().expect("two outputs").reshape(&[n, heads, t]);
+            return (out.pop().expect("two outputs").reshape(&[n, t, width]), lse);
+        }
+        let [q, k, v] = self.split_heads(heads);
+        let (out, lse) = q.attention(&k, &v, scale, causal);
+        (merge_heads(&out, n, t, width), lse.reshape(&[n, heads, t]))
+    }
+
+    /// Gradient of [`packed_attention`](Self::packed_attention) with
+    /// respect to the packed projection `self`, given the saved `out` and
+    /// `lse` and the output gradient `grad` (`[n, t, D]`).
+    pub fn packed_attention_backward(
+        &self,
+        heads: usize,
+        out: &Tensor,
+        lse: &Tensor,
+        grad: &Tensor,
+        scale: f32,
+        causal: bool,
+    ) -> Tensor {
+        let (n, t, width) = packed_geometry(self, heads);
+        assert!(
+            out.shape() == [n, t, width] && grad.shape() == [n, t, width],
+            "packed attention backward: out {:?} / grad {:?} must be [{n}, {t}, {width}]",
+            out.shape(),
+            grad.shape()
+        );
+        if n * t * width > 0
+            && let Some(mut g) =
+                self.device_packed_attention(Some((out, lse, grad)), heads, scale, causal)
+        {
+            return g.pop().expect("one output").reshape(self.shape());
+        }
+        let [q, k, v] = self.split_heads(heads);
+        let split = |x: &Tensor| {
+            x.reshape(&[n, t, heads, width / heads])
+                .permute(&[0, 2, 1, 3])
+        };
+        let lse = lse.reshape(&[n, heads, t]);
+        let (dq, dk, dv) =
+            q.attention_backward(&k, &v, &split(out), &lse, &split(grad), scale, causal);
+        let merged = [dq, dk, dv].map(|g| merge_heads(&g, n, t, width));
+        Tensor::concat(&[&merged[0], &merged[1], &merged[2]], -1)
+    }
+
+    /// Q, K, V of a packed projection as `[n, heads, t, d]` each.
+    fn split_heads(&self, heads: usize) -> [Tensor; 3] {
+        let (n, t, width) = packed_geometry(self, heads);
+        [0, 1, 2].map(|i| {
+            self.narrow(-1, i * width, width)
+                .reshape(&[n, t, heads, width / heads])
+                .permute(&[0, 2, 1, 3])
+        })
+    }
+
+    /// Offers packed attention (forward, or backward given `(out, lse,
+    /// grad)`) to the device.
+    fn device_packed_attention(
+        &self,
+        backward: Option<(&Tensor, &Tensor, &Tensor)>,
+        heads: usize,
+        scale: f32,
+        causal: bool,
+    ) -> Option<Vec<Tensor>> {
+        let (n, t, width) = packed_geometry(self, heads);
+        let d = width / heads;
+        let mut all = vec![self];
+        if let Some((o, l, g)) = backward {
+            all.extend([o, l, g]);
+        }
+        let backend = placement(&all)?;
+        let bufs = all
+            .iter()
+            .map(|x| x.buffer_on(&*backend))
+            .collect::<Option<Vec<_>>>()?;
+        let (out, sizes) = match backward {
+            None => (
+                backend.run(&DeviceOp::PackedAttention {
+                    qkv: &bufs[0],
+                    n,
+                    t,
+                    heads,
+                    d,
+                    scale,
+                    causal,
+                })?,
+                vec![n * t * width, n * heads * t],
+            ),
+            Some(_) => (
+                backend.run(&DeviceOp::PackedAttentionBackward {
+                    qkv: &bufs[0],
+                    out: &bufs[1],
+                    lse: &bufs[2],
+                    grad: &bufs[3],
+                    n,
+                    t,
+                    heads,
+                    d,
+                    scale,
+                    causal,
+                })?,
+                vec![n * t * 3 * width],
+            ),
+        };
+        if out.len() != sizes.len() {
+            return None;
+        }
+        Some(
+            out.into_iter()
+                .zip(sizes)
+                .map(|(b, len)| Tensor::from_device(backend.clone(), b, vec![len]))
+                .collect(),
+        )
+    }
+}
+
+/// `[n, heads, t, d]` back to `[n, t, heads·d]`.
+fn merge_heads(x: &Tensor, n: usize, t: usize, width: usize) -> Tensor {
+    x.permute(&[0, 2, 1, 3]).reshape(&[n, t, width])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +466,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_attention_matches_split_heads() {
+        let mut rng = Rng::new(11);
+        let (n, t, heads, d) = (2, 5, 3, 4);
+        let qkv = Tensor::randn(&[n, t, 3 * heads * d], 0.0, 1.0, &mut rng);
+        let grad = Tensor::randn(&[n, t, heads * d], 0.0, 1.0, &mut rng);
+        let (out, lse) = qkv.packed_attention(heads, 0.5, true);
+        let dqkv = qkv.packed_attention_backward(heads, &out, &lse, &grad, 0.5, true);
+        // Reference: explicit split, attention, merge.
+        let part = |i: usize| {
+            qkv.narrow(-1, i * heads * d, heads * d)
+                .reshape(&[n, t, heads, d])
+                .permute(&[0, 2, 1, 3])
+        };
+        let (q, k, v) = (part(0), part(1), part(2));
+        let (o, l) = q.attention(&k, &v, 0.5, true);
+        let o = o.permute(&[0, 2, 1, 3]).reshape(&[n, t, heads * d]);
+        assert_eq!(out.data(), o.data());
+        assert_eq!(lse.data(), l.data());
+        let g = grad.reshape(&[n, t, heads, d]).permute(&[0, 2, 1, 3]);
+        let (dq, dk, dv) = q.attention_backward(
+            &k,
+            &v,
+            &o.reshape(&[n, t, heads, d]).permute(&[0, 2, 1, 3]),
+            &l,
+            &g,
+            0.5,
+            true,
+        );
+        let m = |x: &Tensor| x.permute(&[0, 2, 1, 3]).reshape(&[n, t, heads * d]);
+        let want = Tensor::concat(&[&m(&dq), &m(&dk), &m(&dv)], -1);
+        assert_eq!(dqkv.shape(), qkv.shape());
+        assert_eq!(dqkv.data(), want.data());
     }
 }

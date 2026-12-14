@@ -56,6 +56,27 @@ pub fn attention(q: &Var, k: &Var, v: &Var, causal: bool) -> Var {
     )
 }
 
+/// [`attention`] straight from a packed projection `qkv` `[n, t, 3·D]`
+/// (Q, K, V side by side, each `heads` heads of `D / heads`), returning
+/// the heads side by side, `[n, t, D]`. Saves the split and merge copies
+/// (and their gradients): a GPU reads and writes the packed layout in
+/// place (see [`Tensor::packed_attention`]).
+pub fn packed_attention(qkv: &Var, heads: usize, causal: bool) -> Var {
+    let d = qkv.shape()[2] / 3 / heads;
+    let scale = 1.0 / (d as f32).sqrt();
+    let (out, lse) = qkv.value().packed_attention(heads, scale, causal);
+    Var::from_op(
+        "packed_attention",
+        out,
+        vec![qkv.clone()],
+        move |g, p, out| {
+            vec![Some(p[0].value().packed_attention_backward(
+                heads, out, &lse, g, scale, causal,
+            ))]
+        },
+    )
+}
+
 /// A `[t, t]` additive mask that stops position `i` from attending to any
 /// later position `j > i` (for autoregressive models).
 pub fn causal_mask(t: usize) -> Tensor {

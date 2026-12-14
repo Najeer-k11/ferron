@@ -24,6 +24,10 @@ pub(crate) const SIGNATURES: &[(&str, &[ArgKind])] = &[
     ("sgemm_64x128", SGEMM),
     ("sgemm_128x64", SGEMM),
     ("sgemm_128x128", SGEMM),
+    ("bgemm_64x64", SGEMM),
+    ("bgemm_64x128", SGEMM),
+    ("bgemm_128x64", SGEMM),
+    ("bgemm_128x128", SGEMM),
     ("fill", &[I32, F32, Ptr]),
     ("attn_fwd_32", ATTN_FWD),
     ("attn_fwd_64", ATTN_FWD),
@@ -31,7 +35,26 @@ pub(crate) const SIGNATURES: &[(&str, &[ArgKind])] = &[
     ("attn_bwd_kv_64", ATTN_BWD_KV),
     ("attn_bwd_q_32", ATTN_BWD_Q),
     ("attn_bwd_q_64", ATTN_BWD_Q),
-    ("attn_bwd_delta", &[I32, I32, Ptr, Ptr, Ptr]),
+    (
+        "attn_bwd_delta",
+        &[I32, I32, I32, I32, I32, I32, Ptr, Ptr, Ptr],
+    ),
+    (
+        "layer_norm_fwd",
+        &[I32, I32, F32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr],
+    ),
+    (
+        "layer_norm_bwd_dx",
+        &[I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr],
+    ),
+    (
+        "layer_norm_bwd_params",
+        &[I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr],
+    ),
+    ("bias_gelu", &[I32, I32, Ptr, Ptr, Ptr, Ptr]),
+    ("attn_fwd_tc", ATTN_FWD),
+    ("attn_bwd_kv_tc", ATTN_BWD_KV),
+    ("attn_bwd_q_tc", ATTN_BWD_Q),
     (
         "gather",
         &[
@@ -95,11 +118,17 @@ const WINDOW: &[ArgKind] = &[
     I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, Ptr, Ptr,
 ];
 
-/// `attn_fwd_*`: tq, tk, d, scale, causal, Q, K, V, O, L.
-const ATTN_FWD: &[ArgKind] = &[I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr];
-/// `attn_bwd_kv_*`: tq, tk, d, scale, causal, Q, K, V, dO, L, D, dK, dV.
-const ATTN_BWD_KV: &[ArgKind] = &[
-    I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr,
+/// `attn_fwd_*`: tq, tk, d, scale, causal, layout (heads, q_bs, k_bs, rs,
+/// o_bs, o_rs), Q, K, V, O, L.
+const ATTN_FWD: &[ArgKind] = &[
+    I32, I32, I32, F32, I32, I32, I32, I32, I32, I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr,
 ];
-/// `attn_bwd_q_*`: tq, tk, d, scale, causal, Q, K, V, dO, L, D, dQ.
-const ATTN_BWD_Q: &[ArgKind] = &[I32, I32, I32, F32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr];
+/// `attn_bwd_kv_*`: tq, tk, d, scale, causal, layout, Q, K, V, dO, L, D,
+/// dK, dV.
+const ATTN_BWD_KV: &[ArgKind] = &[
+    I32, I32, I32, F32, I32, I32, I32, I32, I32, I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr,
+];
+/// `attn_bwd_q_*`: tq, tk, d, scale, causal, layout, Q, K, V, dO, L, D, dQ.
+const ATTN_BWD_Q: &[ArgKind] = &[
+    I32, I32, I32, F32, I32, I32, I32, I32, I32, I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr,
+];

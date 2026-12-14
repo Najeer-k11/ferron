@@ -211,14 +211,24 @@ impl LayerNorm {
 }
 
 impl Module for LayerNorm {
+    /// One fused operation each way (a single kernel per direction on a
+    /// GPU; see [`Tensor::layer_norm`]).
     fn forward(&self, input: &Var) -> Var {
-        let mean = input.mean_axis(-1, true);
-        let centered = input.sub(&mean);
-        let var = centered.mul(&centered).mean_axis(-1, true);
-        centered
-            .div(&var.add_scalar(self.eps).sqrt())
-            .mul(&self.gamma)
-            .add(&self.beta)
+        let (out, mean, rstd) =
+            input
+                .value()
+                .layer_norm(&self.gamma.value(), &self.beta.value(), self.eps);
+        Var::from_op(
+            "layer_norm",
+            out,
+            vec![input.clone(), self.gamma.clone(), self.beta.clone()],
+            move |g, p, _| {
+                let (dx, dg, db) = p[0]
+                    .value()
+                    .layer_norm_backward(&p[1].value(), &mean, &rstd, g);
+                vec![Some(dx), Some(dg), Some(db)]
+            },
+        )
     }
 
     fn parameters(&self) -> Vec<Var> {

@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use ferron::cuda::Device;
+use ferron::cuda::{Device, MatmulPrecision};
 use ferron::nn::padding_mask;
 use ferron::prelude::*;
 use ferron::tensor::Window2d;
@@ -811,6 +811,258 @@ fn fused_attention_matches_the_cpu() {
         ] {
             assert!(g.is_on_device(), "{what}: {name} left the GPU");
             assert_close(g, w, 1e-3, &format!("{what}: {name}"));
+        }
+    }
+}
+
+/// `x` rounded to the nearest bfloat16 (ties to even), as the GPU does.
+fn round_bf16(x: f32) -> f32 {
+    let u = x.to_bits();
+    f32::from_bits(u.wrapping_add(0x7fff + ((u >> 16) & 1)) & 0xffff_0000)
+}
+
+#[test]
+fn bf16_tensor_core_matmul_matches_rounded_inputs() {
+    if gpu().is_none() {
+        return;
+    }
+    // A separate handle: the precision setting is per device, and the
+    // other tests (sharing `gpu()`) expect FP32.
+    let dev = Device::new(0).expect("GPU");
+    assert!(dev.set_matmul_precision(MatmulPrecision::Bf16));
+    let stored = |t: bool, r: usize, c: usize| if t { [c, r] } else { [r, c] };
+    let mut seed = 5000;
+    // 64- and 128-wide tiles with partial edges; k = 700 forces split-K on
+    // the small outputs; batches; plain and transposed operands. (m, n
+    // below 48 would stay in FP32 and are covered elsewhere.)
+    for (m, n) in [(64, 64), (200, 70), (70, 260), (300, 300)] {
+        for k in [40, 700] {
+            for batch in [&[][..], &[3]] {
+                for (ta, tb) in [(false, false), (true, false), (false, true)] {
+                    seed += 2;
+                    let mut sa = batch.to_vec();
+                    sa.extend(stored(ta, m, k));
+                    let mut sb = batch.to_vec();
+                    sb.extend(stored(tb, k, n));
+                    let (a, b) = (randn(&sa, seed), randn(&sb, seed + 1));
+                    let mul = |a: &Tensor, b: &Tensor| match (ta, tb) {
+                        (false, false) => a.matmul(b),
+                        (true, false) => a.matmul_tn(b),
+                        _ => a.matmul_nt(b),
+                    };
+                    let rounded = |t: &Tensor| {
+                        Tensor::new(t.data().iter().map(|&x| round_bf16(x)).collect(), t.shape())
+                    };
+                    let want = mul(&rounded(&a), &rounded(&b));
+                    let got = mul(&a.to_device(&dev), &b.to_device(&dev));
+                    let what = format!(
+                        "bf16 {sa:?}{} @ {sb:?}{}",
+                        ["", "ᵀ"][ta as usize],
+                        ["", "ᵀ"][tb as usize]
+                    );
+                    assert!(got.is_on_device(), "{what}");
+                    // Same rounded inputs: only the FP32 summation order differs.
+                    assert_close(&got, &want, 1e-4 * (k as f32).sqrt(), &what);
+                    // And it really ran in bfloat16: unrounded FP32 differs.
+                    let exact = mul(&a, &b);
+                    let diff = got
+                        .data()
+                        .iter()
+                        .zip(exact.data())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(diff > 1e-3, "{what}: no bf16 rounding visible ({diff})");
+                }
+            }
+        }
+    }
+    // Back to FP32: exact again.
+    assert!(dev.set_matmul_precision(MatmulPrecision::Fp32));
+    let (a, b) = (randn(&[100, 90], 1), randn(&[90, 80], 2));
+    assert_close(
+        &a.to_device(&dev).matmul(&b.to_device(&dev)),
+        &a.matmul(&b),
+        1e-4,
+        "fp32 again",
+    );
+}
+
+/// Largest |got − want| relative to the largest |want|.
+fn relative_error(got: &Tensor, want: &Tensor) -> f32 {
+    assert_eq!(got.shape(), want.shape());
+    let scale = want
+        .data()
+        .iter()
+        .fold(0.0f32, |m, x| m.max(x.abs()))
+        .max(1e-6);
+    got.data()
+        .iter()
+        .zip(want.data())
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+        / scale
+}
+
+#[test]
+fn bf16_tensor_core_attention_is_close_to_fp32() {
+    if gpu().is_none() {
+        return;
+    }
+    let dev = Device::new(0).expect("GPU");
+    assert!(dev.set_matmul_precision(MatmulPrecision::Bf16));
+    // Head size 64 (the tensor-core kernels): ragged lengths, a cache
+    // offset, single-token decoding, several key blocks, causal or not.
+    for (i, &(bh, tq, tk, causal)) in [
+        (3, 70, 70, true),
+        (2, 5, 77, true),
+        (4, 1, 130, true),
+        (2, 45, 61, false),
+        (1, 200, 200, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seed = 7000 + 10 * i as u64;
+        let (q, k, v) = (
+            randn(&[bh, tq, 64], seed),
+            randn(&[bh, tk, 64], seed + 1),
+            randn(&[bh, tk, 64], seed + 2),
+        );
+        let grad = randn(&[bh, tq, 64], seed + 3);
+        let what = format!("bf16 attention bh {bh} tq {tq} tk {tk} causal {causal}");
+        let (out, lse) = q.attention(&k, &v, 0.125, causal);
+        let (gq, gk, gv) = (q.to_device(&dev), k.to_device(&dev), v.to_device(&dev));
+        let (g_out, g_lse) = gq.attention(&gk, &gv, 0.125, causal);
+        let want = q.attention_backward(&k, &v, &out, &lse, &grad, 0.125, causal);
+        let got = gq.attention_backward(
+            &gk,
+            &gv,
+            &g_out,
+            &g_lse,
+            &grad.to_device(&dev),
+            0.125,
+            causal,
+        );
+        for (name, g, w, tol) in [
+            ("output", &g_out, &out, 2e-2),
+            ("log-sum-exp", &g_lse, &lse, 1e-2),
+            ("dq", &got.0, &want.0, 3e-2),
+            ("dk", &got.1, &want.1, 3e-2),
+            ("dv", &got.2, &want.2, 3e-2),
+        ] {
+            assert!(g.is_on_device(), "{what}: {name} left the GPU");
+            let e = relative_error(g, w);
+            assert!(e < tol, "{what}: {name} relative error {e}");
+            // Rounding to bfloat16 must be visible: these are not the FP32 kernels.
+            if name != "log-sum-exp" {
+                assert!(e > 1e-5, "{what}: {name} matches FP32 exactly ({e})");
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_layer_norm_matches_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    // Ragged widths (narrower and wider than a warp) and row counts that
+    // leave partial blocks of 8 rows and partial gradient chunks of 64.
+    for (i, &(rows, dim)) in [(1, 5), (13, 33), (130, 384), (2048, 384), (70, 1000)]
+        .iter()
+        .enumerate()
+    {
+        let seed = 9000 + 10 * i as u64;
+        let x = randn(&[rows, dim], seed).mul_scalar(3.0).add_scalar(1.5);
+        let (g, b) = (randn(&[dim], seed + 1), randn(&[dim], seed + 2));
+        let dy = randn(&[rows, dim], seed + 3);
+        let what = format!("layer norm {rows}×{dim}");
+        let (y, mean, rstd) = x.layer_norm(&g, &b, 1e-5);
+        let on = |t: &Tensor| t.to_device(dev);
+        let (gy, gmean, grstd) = on(&x).layer_norm(&on(&g), &on(&b), 1e-5);
+        assert!(gy.is_on_device(), "{what}");
+        assert_close(&gy, &y, 1e-4, &what);
+        assert_close(&gmean, &mean, 1e-4, &what);
+        assert_close(&grstd, &rstd, 1e-4, &what);
+        let want = x.layer_norm_backward(&g, &mean, &rstd, &dy);
+        let got = on(&x).layer_norm_backward(&on(&g), &gmean, &grstd, &on(&dy));
+        assert!(got.0.is_on_device() && got.1.is_on_device(), "{what}");
+        assert_close(&got.0, &want.0, 1e-4, &format!("{what} dx"));
+        let tol = 1e-5 * rows as f32 + 1e-4;
+        assert_close(&got.1, &want.1, tol, &format!("{what} dγ"));
+        assert_close(&got.2, &want.2, tol, &format!("{what} dβ"));
+    }
+}
+
+#[test]
+fn fused_bias_gelu_matches_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    for (i, &(rows, dim)) in [(1, 5), (13, 33), (2048, 1536)].iter().enumerate() {
+        let seed = 9500 + 10 * i as u64;
+        let x = randn(&[rows, dim], seed).mul_scalar(2.0);
+        let (b, dy) = (randn(&[dim], seed + 1), randn(&[rows, dim], seed + 2));
+        let what = format!("bias gelu {rows}×{dim}");
+        let on = |t: &Tensor| t.to_device(dev);
+        let y = on(&x).bias_gelu(&on(&b));
+        assert!(y.is_on_device(), "{what}");
+        assert_close(&y, &x.bias_gelu(&b), 1e-5, &what);
+        let (want_dx, want_db) = x.bias_gelu_backward(&b, &dy);
+        let (dx, db) = on(&x).bias_gelu_backward(&on(&b), &on(&dy));
+        assert!(dx.is_on_device() && db.is_on_device(), "{what}");
+        assert_close(&dx, &want_dx, 1e-5, &format!("{what} dx"));
+        assert_close(
+            &db,
+            &want_db,
+            1e-5 * rows as f32 + 1e-4,
+            &format!("{what} db"),
+        );
+    }
+}
+
+#[test]
+fn packed_attention_matches_the_cpu_in_fp32_and_bf16() {
+    if gpu().is_none() {
+        return;
+    }
+    // Its own handle, so BF16 does not leak into the other tests.
+    let dev = Device::new(0).expect("GPU");
+    for precision in [MatmulPrecision::Fp32, MatmulPrecision::Bf16] {
+        assert!(dev.set_matmul_precision(precision));
+        // Head sizes 64 (tensor cores under BF16) and 32, ragged lengths.
+        for (i, &(n, t, heads, d, causal)) in [
+            (2, 70, 3, 64, true),
+            (1, 130, 2, 64, false),
+            (2, 45, 4, 32, true),
+            (1, 1, 6, 64, true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let seed = 11_000 + 10 * i as u64;
+            let qkv = randn(&[n, t, 3 * heads * d], seed);
+            let grad = randn(&[n, t, heads * d], seed + 1);
+            let scale = 1.0 / (d as f32).sqrt();
+            let what = format!("{precision:?} packed n {n} t {t} heads {heads} d {d}");
+            let (out, lse) = qkv.packed_attention(heads, scale, causal);
+            let want = qkv.packed_attention_backward(heads, &out, &lse, &grad, scale, causal);
+            let g = qkv.to_device(&dev);
+            let (g_out, g_lse) = g.packed_attention(heads, scale, causal);
+            let got = g.packed_attention_backward(
+                heads,
+                &g_out,
+                &g_lse,
+                &grad.to_device(&dev),
+                scale,
+                causal,
+            );
+            assert!(g_out.is_on_device() && got.is_on_device(), "{what}");
+            let bf16 = precision == MatmulPrecision::Bf16 && d == 64;
+            let tol = if bf16 { 3e-2 } else { 1e-4 };
+            for (name, a, b) in [
+                ("out", &g_out, &out),
+                ("lse", &g_lse, &lse),
+                ("dqkv", &got, &want),
+            ] {
+                let e = relative_error(a, b);
+                assert!(e < tol, "{what}: {name} relative error {e}");
+            }
         }
     }
 }

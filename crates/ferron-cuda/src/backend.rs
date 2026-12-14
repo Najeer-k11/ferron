@@ -22,6 +22,77 @@ enum Fail {
     Cuda(CudaError),
 }
 
+/// Where the attention kernels find their operands (see `ATTN_LAYOUT` in
+/// kernels.cu): batch strides of Q, K and O, row strides of the inputs and
+/// the output, for blocks of `heads` heads.
+#[derive(Clone, Copy)]
+struct AttnLayout {
+    packed: bool,
+    heads: usize,
+    q_bs: usize,
+    k_bs: usize,
+    rs: usize,
+    o_bs: usize,
+    o_rs: usize,
+}
+
+impl AttnLayout {
+    /// Separate `[bh, tq, d]` / `[bh, tk, d]` tensors.
+    fn contiguous(tq: usize, tk: usize, d: usize) -> Self {
+        Self {
+            packed: false,
+            heads: 1,
+            q_bs: tq * d,
+            k_bs: tk * d,
+            rs: d,
+            o_bs: tq * d,
+            o_rs: d,
+        }
+    }
+
+    /// One `[n, t, 3·heads·d]` projection (Q, K, V side by side, heads
+    /// within each), output `[n, t, heads·d]`.
+    fn packed(t: usize, heads: usize, d: usize) -> Self {
+        let width = heads * d;
+        Self {
+            packed: true,
+            heads,
+            q_bs: t * 3 * width,
+            k_bs: t * 3 * width,
+            rs: 3 * width,
+            o_bs: t * width,
+            o_rs: width,
+        }
+    }
+
+    /// Floats spanned by Q (the whole packed projection), K and O.
+    fn q_len(&self, bh: usize) -> usize {
+        bh / self.heads * self.q_bs
+    }
+
+    fn k_len(&self, bh: usize) -> usize {
+        bh / self.heads * self.k_bs
+    }
+
+    fn o_len(&self, bh: usize) -> usize {
+        bh / self.heads * self.o_bs
+    }
+
+    fn args(&self) -> Result<[Arg; 6]> {
+        Ok([
+            int(self.heads)?,
+            int(self.q_bs)?,
+            int(self.k_bs)?,
+            int(self.rs)?,
+            int(self.o_bs)?,
+            int(self.o_rs)?,
+        ])
+    }
+}
+
+/// Rows per partial sum in the layer-norm parameter gradients (as
+/// `LN_CHUNK` in kernels.cu).
+const LN_CHUNK: usize = 64;
 impl From<CudaError> for Fail {
     fn from(e: CudaError) -> Fail {
         Fail::Cuda(e)
@@ -270,8 +341,12 @@ impl Device {
                 causal,
             } => {
                 let geometry = (bh, tq, tk, d, scale, causal);
-                let bufs = [self.buffer(q)?, self.buffer(k)?, self.buffer(v)?];
-                return self.attention(geometry, bufs, None);
+                let inputs = [
+                    self.buffer(q)?.arg(),
+                    self.buffer(k)?.arg(),
+                    self.buffer(v)?.arg(),
+                ];
+                return self.attention(geometry, AttnLayout::contiguous(tq, tk, d), inputs, None);
             }
             DeviceOp::AttentionBackward {
                 q,
@@ -288,29 +363,207 @@ impl Device {
                 causal,
             } => {
                 let geometry = (bh, tq, tk, d, scale, causal);
-                let bufs = [self.buffer(q)?, self.buffer(k)?, self.buffer(v)?];
+                let inputs = [
+                    self.buffer(q)?.arg(),
+                    self.buffer(k)?.arg(),
+                    self.buffer(v)?.arg(),
+                ];
                 let saved = [self.buffer(out)?, self.buffer(lse)?, self.buffer(grad)?];
-                return self.attention(geometry, bufs, Some(saved));
+                return self.attention(
+                    geometry,
+                    AttnLayout::contiguous(tq, tk, d),
+                    inputs,
+                    Some(saved),
+                );
+            }
+            DeviceOp::PackedAttention {
+                qkv,
+                n,
+                t,
+                heads,
+                d,
+                scale,
+                causal,
+            } => {
+                let qkv = self.buffer(qkv)?;
+                let width = heads * d;
+                let inputs = [
+                    qkv.arg(),
+                    Arg::Ptr(qkv.addr(width)),
+                    Arg::Ptr(qkv.addr(2 * width)),
+                ];
+                let geometry = (n * heads, t, t, d, scale, causal);
+                return self.attention(geometry, AttnLayout::packed(t, heads, d), inputs, None);
+            }
+            DeviceOp::PackedAttentionBackward {
+                qkv,
+                out,
+                lse,
+                grad,
+                n,
+                t,
+                heads,
+                d,
+                scale,
+                causal,
+            } => {
+                let qkv = self.buffer(qkv)?;
+                let width = heads * d;
+                let inputs = [
+                    qkv.arg(),
+                    Arg::Ptr(qkv.addr(width)),
+                    Arg::Ptr(qkv.addr(2 * width)),
+                ];
+                let saved = [self.buffer(out)?, self.buffer(lse)?, self.buffer(grad)?];
+                let geometry = (n * heads, t, t, d, scale, causal);
+                return self.attention(
+                    geometry,
+                    AttnLayout::packed(t, heads, d),
+                    inputs,
+                    Some(saved),
+                );
+            }
+            DeviceOp::BiasGelu {
+                x,
+                bias,
+                grad,
+                rows,
+                dim,
+            } => {
+                let n = rows * dim;
+                let out = Buffer::alloc(self, n)?;
+                let grad = match grad {
+                    Some(g) => Some(self.buffer(g)?),
+                    None => None,
+                };
+                let args = [
+                    int(n)?,
+                    int(dim)?,
+                    self.buffer(x)?.arg(),
+                    self.buffer(bias)?.arg(),
+                    grad.map_or(Arg::Ptr(0), |g| g.arg()),
+                    out.arg(),
+                ];
+                self.launch_n("bias_gelu", n, &args)?;
+                return Ok(vec![out]);
+            }
+            DeviceOp::LayerNorm {
+                x,
+                gamma,
+                beta,
+                rows,
+                dim,
+                eps,
+            } => {
+                let (y, mean, rstd) = (
+                    Buffer::alloc(self, rows * dim)?,
+                    Buffer::alloc(self, rows)?,
+                    Buffer::alloc(self, rows)?,
+                );
+                let args = [
+                    int(rows)?,
+                    int(dim)?,
+                    f(eps),
+                    self.buffer(x)?.arg(),
+                    self.buffer(gamma)?.arg(),
+                    self.buffer(beta)?.arg(),
+                    y.arg(),
+                    mean.arg(),
+                    rstd.arg(),
+                ];
+                int(rows * dim)?;
+                let blocks = u32::try_from(rows.div_ceil(8)).map_err(|_| Fail::Unsupported)?;
+                self.launch("layer_norm_fwd", (blocks, 1, 1), (256, 1, 1), &args)?;
+                return Ok(vec![y, mean, rstd]);
+            }
+            DeviceOp::LayerNormBackward {
+                x,
+                gamma,
+                mean,
+                rstd,
+                grad,
+                rows,
+                dim,
+            } => {
+                int(rows * dim)?;
+                let (x, mean, rstd, grad) = (
+                    self.buffer(x)?,
+                    self.buffer(mean)?,
+                    self.buffer(rstd)?,
+                    self.buffer(grad)?,
+                );
+                let dx = Buffer::alloc(self, rows * dim)?;
+                let blocks = u32::try_from(rows.div_ceil(8)).map_err(|_| Fail::Unsupported)?;
+                let args = [
+                    int(rows)?,
+                    int(dim)?,
+                    x.arg(),
+                    self.buffer(gamma)?.arg(),
+                    mean.arg(),
+                    rstd.arg(),
+                    grad.arg(),
+                    dx.arg(),
+                ];
+                self.launch("layer_norm_bwd_dx", (blocks, 1, 1), (256, 1, 1), &args)?;
+                // dγ, dβ: per-chunk partial sums, then a fixed-order sum.
+                let chunks = rows.div_ceil(LN_CHUNK);
+                let (pg, pb) = (
+                    Buffer::alloc(self, chunks * dim)?,
+                    Buffer::alloc(self, chunks * dim)?,
+                );
+                let grid = (
+                    u32::try_from(dim.div_ceil(32)).map_err(|_| Fail::Unsupported)?,
+                    u32::try_from(chunks)
+                        .ok()
+                        .filter(|&c| c <= 65535)
+                        .ok_or(Fail::Unsupported)?,
+                    1,
+                );
+                let args = [
+                    int(rows)?,
+                    int(dim)?,
+                    x.arg(),
+                    mean.arg(),
+                    rstd.arg(),
+                    grad.arg(),
+                    pg.arg(),
+                    pb.arg(),
+                ];
+                self.launch("layer_norm_bwd_params", grid, (256, 1, 1), &args)?;
+                let dg = self.reduce(ReduceOp::Sum, &pg, 1, chunks, dim)?;
+                let db = self.reduce(ReduceOp::Sum, &pb, 1, chunks, dim)?;
+                return Ok(vec![dx, dg, db]);
             }
             _ => return Err(Fail::Unsupported),
         };
         Ok(vec![out])
     }
 
-    /// Fused attention: forward (`[O, L]`) or, given `[O, L, dO]`, backward
-    /// (`[dQ, dK, dV]`). Head sizes up to 64 only; larger ones decline and
-    /// run as separate operations.
+    /// Fused attention over `geometry` = (batch·heads, tq, tk, head size,
+    /// scale, causal) with Q, K, V at `inputs` laid out as `layout` says:
+    /// forward gives `[O, L]`; given `[O, L, dO]`, backward gives `[dQ, dK,
+    /// dV]` (contiguous) or the single packed `[dQKV]`. Head sizes up to 64
+    /// only; larger ones decline and run as separate operations.
     #[allow(clippy::type_complexity)]
     fn attention(
         &self,
         (bh, tq, tk, d, scale, causal): (usize, usize, usize, usize, f32, bool),
-        [q, k, v]: [&Buffer; 3],
+        layout: AttnLayout,
+        [q, k, v]: [Arg; 3],
         backward: Option<[&Buffer; 3]>,
     ) -> Result<Vec<Buffer>> {
+        // Head size 64 with BF16 precision: the tensor-core kernels (64-row
+        // blocks of 128 threads); otherwise the FP32 kernels.
+        let tensor_cores = d == 64 && self.matmul_precision() == crate::MatmulPrecision::Bf16;
         let dm = match d {
             1..=32 => 32,
             33..=64 => 64,
             _ => return Err(Fail::Unsupported),
+        };
+        let (suffix, threads, fwd_rows, bwd_rows) = if tensor_cores {
+            ("tc".to_string(), 128, 64, 64)
+        } else {
+            (dm.to_string(), 256, 64, 32)
         };
         let blocks =
             |n: usize, tile: usize| u32::try_from(n.div_ceil(tile)).map_err(|_| Fail::Unsupported);
@@ -319,64 +572,84 @@ impl Device {
             .filter(|&h| h as usize <= 65535)
             .ok_or(Fail::Unsupported)?;
         // Every index the kernels form must fit in 32 bits.
-        int(bh * tq.max(tk) * d)?;
-        let head = [
+        int(layout.q_len(bh))?;
+        int(layout.k_len(bh))?;
+        int(layout.o_len(bh))?;
+        let mut head = vec![
             int(tq)?,
             int(tk)?,
             int(d)?,
             f(scale),
             int(usize::from(causal))?,
         ];
+        head.extend(layout.args()?);
         match backward {
             None => {
-                let out = Buffer::alloc(self, bh * tq * d)?;
+                let out = Buffer::alloc(self, layout.o_len(bh))?;
                 let lse = Buffer::alloc(self, bh * tq)?;
-                let mut args = head.to_vec();
-                args.extend([q.arg(), k.arg(), v.arg(), out.arg(), lse.arg()]);
+                let mut args = head.clone();
+                args.extend([q, k, v, out.arg(), lse.arg()]);
                 self.launch(
-                    &format!("attn_fwd_{dm}"),
-                    (blocks(tq, 64)?, heads, 1),
-                    (256, 1, 1),
+                    &format!("attn_fwd_{suffix}"),
+                    (blocks(tq, fwd_rows)?, heads, 1),
+                    (threads, 1, 1),
                     &args,
                 )?;
                 Ok(vec![out, lse])
             }
             Some([out, lse, grad]) => {
                 let delta = Buffer::alloc(self, bh * tq)?;
-                let rows = [int(bh * tq)?, int(d)?, out.arg(), grad.arg(), delta.arg()];
-                self.launch_n("attn_bwd_delta", bh * tq, &rows)?;
-                let saved = [
-                    q.arg(),
-                    k.arg(),
-                    v.arg(),
+                let rows = [
+                    int(bh * tq)?,
+                    int(d)?,
+                    int(tq)?,
+                    int(layout.heads)?,
+                    int(layout.o_bs)?,
+                    int(layout.o_rs)?,
+                    out.arg(),
                     grad.arg(),
-                    lse.arg(),
                     delta.arg(),
                 ];
-                let (dq, dk, dv) = (
-                    Buffer::alloc(self, bh * tq * d)?,
-                    Buffer::alloc(self, bh * tk * d)?,
-                    Buffer::alloc(self, bh * tk * d)?,
-                );
-                let mut args = head.to_vec();
-                args.extend(saved);
-                args.extend([dk.arg(), dv.arg()]);
+                self.launch_n("attn_bwd_delta", bh * tq, &rows)?;
+                let saved = [q, k, v, grad.arg(), lse.arg(), delta.arg()];
+                // Gradients in the inputs' layout: one packed buffer, or three.
+                let (grads, dq, dk, dv) = if layout.packed {
+                    let dqkv = Buffer::alloc(self, layout.q_len(bh))?;
+                    let width = layout.heads * d;
+                    let (dq, dk, dv) = (
+                        dqkv.arg(),
+                        Arg::Ptr(dqkv.addr(width)),
+                        Arg::Ptr(dqkv.addr(2 * width)),
+                    );
+                    (vec![dqkv], dq, dk, dv)
+                } else {
+                    let (dq, dk, dv) = (
+                        Buffer::alloc(self, bh * tq * d)?,
+                        Buffer::alloc(self, bh * tk * d)?,
+                        Buffer::alloc(self, bh * tk * d)?,
+                    );
+                    let args = (dq.arg(), dk.arg(), dv.arg());
+                    (vec![dq, dk, dv], args.0, args.1, args.2)
+                };
+                let mut args = head.clone();
+                args.extend(saved.iter().copied());
+                args.extend([dk, dv]);
                 self.launch(
-                    &format!("attn_bwd_kv_{dm}"),
-                    (blocks(tk, 32)?, heads, 1),
-                    (256, 1, 1),
+                    &format!("attn_bwd_kv_{suffix}"),
+                    (blocks(tk, bwd_rows)?, heads, 1),
+                    (threads, 1, 1),
                     &args,
                 )?;
-                let mut args = head.to_vec();
+                let mut args = head;
                 args.extend(saved);
-                args.push(dq.arg());
+                args.push(dq);
                 self.launch(
-                    &format!("attn_bwd_q_{dm}"),
-                    (blocks(tq, 32)?, heads, 1),
-                    (256, 1, 1),
+                    &format!("attn_bwd_q_{suffix}"),
+                    (blocks(tq, bwd_rows)?, heads, 1),
+                    (threads, 1, 1),
                     &args,
                 )?;
-                Ok(vec![dq, dk, dv])
+                Ok(grads)
             }
         }
     }

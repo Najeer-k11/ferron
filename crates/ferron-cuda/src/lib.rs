@@ -42,7 +42,7 @@ mod offload;
 #[allow(unsafe_code)]
 mod sys;
 
-pub use device::{Device, Version};
+pub use device::{Device, MatmulPrecision, Version};
 pub use gpu_tensor::GpuTensor;
 pub use offload::{disable_matmul_offload, enable_matmul_offload};
 

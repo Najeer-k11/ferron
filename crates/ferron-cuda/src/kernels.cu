@@ -228,6 +228,158 @@ __device__ __forceinline__ void sgemm_tile_wide(int M, int N, int K,
     }
 }
 
+// ---------------------------------------------------------------------------
+// BF16 tensor-core GEMM (opt-in: Device::set_matmul_precision).
+//
+// Same interface as the SGEMM kernels (FP32 operands through strides,
+// split-K slabs), but each BK = 32 slice is rounded to bfloat16 while
+// being staged in shared memory, and multiplied with the tensor cores'
+// mma.sync m16n8k16 instruction, accumulating in FP32. bfloat16 keeps
+// FP32's exponent range with an 8-bit significand, so products lose
+// precision (≈3 significant digits per input) but never overflow.
+//
+// 256 threads = 8 warps in a 2 × 4 grid; each warp computes a
+// (BM/2) × (BN/4) part of the tile as (BM/32) × (BN/32) mma tiles. Shared
+// memory holds A as [m][k] and B as [n][k] (k contiguous), rows padded
+// by 8 halves so the fragment loads of a warp hit distinct banks.
+// Requires sm_80 or newer; the host only selects it there.
+// ---------------------------------------------------------------------------
+#define BK16 32
+#define BPAD 8
+
+__device__ __forceinline__ unsigned short to_bf16(float x)
+{
+#if __CUDA_ARCH__ >= 800
+    unsigned short r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x));
+    return r;
+#else
+    return 0;
+#endif
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ void bgemm_tile(int M, int N, int K, const float* __restrict__ A,
+                                           int sam, int sak, const float* __restrict__ B, int sbk,
+                                           int sbn, float* __restrict__ C, int sa_batch,
+                                           int sb_batch, int splits, int k_chunk)
+{
+#if __CUDA_ARCH__ >= 800
+    constexpr int WM = BM / 2, WN = BN / 4;  // warp tile
+    constexpr int MT = WM / 16, NT = WN / 8;  // mma tiles per warp
+    __shared__ __align__(16) unsigned short As[BM][BK16 + BPAD];
+    __shared__ __align__(16) unsigned short Bs[BN][BK16 + BPAD];
+
+    const int z = blockIdx.z;
+    const int batch = z / splits, split = z - batch * splits;
+    A += (long long)batch * sa_batch;
+    B += (long long)batch * sb_batch;
+    C += (long long)z * M * N;
+    const int k_begin = split * k_chunk;
+    const int k_end = min(K, k_begin + k_chunk);
+
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int wm = warp / 4, wn = warp % 4;
+    const int g = lane / 4, t = lane % 4;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int x = 0; x < 4; ++x) acc[i][j][x] = 0.0f;
+
+    // Global loads coalesce along whichever axis is contiguous, as in
+    // sgemm_tile; the next slice is fetched while the current one is used.
+    constexpr int LA = BM * BK16 / 256, LB = BN * BK16 / 256;
+    const bool a_rows = sak == 1, b_rows = sbn == 1 || sbk != 1;
+    float ra[LA], rb[LB];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int l = 0; l < LA; ++l) {
+            int i = tid + 256 * l;
+            int m = a_rows ? i / BK16 : i % BM, k = a_rows ? i % BK16 : i / BM;
+            int gm = row0 + m, gk = k0 + k;
+            ra[l] = (gm < M && gk < k_end) ? A[(long long)gm * sam + (long long)gk * sak] : 0.0f;
+        }
+#pragma unroll
+        for (int l = 0; l < LB; ++l) {
+            int i = tid + 256 * l;
+            int k = b_rows ? i / BN : i % BK16, n = b_rows ? i % BN : i / BK16;
+            int gk = k0 + k, gn = col0 + n;
+            rb[l] = (gk < k_end && gn < N) ? B[(long long)gk * sbk + (long long)gn * sbn] : 0.0f;
+        }
+    };
+
+    fetch(k_begin);
+    for (int k0 = k_begin; k0 < k_end; k0 += BK16) {
+#pragma unroll
+        for (int l = 0; l < LA; ++l) {
+            int i = tid + 256 * l;
+            int m = a_rows ? i / BK16 : i % BM, k = a_rows ? i % BK16 : i / BM;
+            As[m][k] = to_bf16(ra[l]);
+        }
+#pragma unroll
+        for (int l = 0; l < LB; ++l) {
+            int i = tid + 256 * l;
+            int k = b_rows ? i / BN : i % BK16, n = b_rows ? i % BN : i / BK16;
+            Bs[n][k] = to_bf16(rb[l]);
+        }
+        __syncthreads();
+        if (k0 + BK16 < k_end) fetch(k0 + BK16);
+
+#pragma unroll
+        for (int kk = 0; kk < BK16; kk += 16) {
+            unsigned a[MT][4], b[NT][2];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const int r = wm * WM + i * 16 + g;
+                a[i][0] = *reinterpret_cast<const unsigned*>(&As[r][kk + t * 2]);
+                a[i][1] = *reinterpret_cast<const unsigned*>(&As[r + 8][kk + t * 2]);
+                a[i][2] = *reinterpret_cast<const unsigned*>(&As[r][kk + t * 2 + 8]);
+                a[i][3] = *reinterpret_cast<const unsigned*>(&As[r + 8][kk + t * 2 + 8]);
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int n = wn * WN + j * 8 + g;
+                b[j][0] = *reinterpret_cast<const unsigned*>(&Bs[n][kk + t * 2]);
+                b[j][1] = *reinterpret_cast<const unsigned*>(&Bs[n][kk + t * 2 + 8]);
+            }
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]),
+                          "+f"(acc[i][j][3])
+                        : "r"(a[i][0]), "r"(a[i][1]), "r"(a[i][2]), "r"(a[i][3]), "r"(b[j][0]),
+                          "r"(b[j][1]));
+        }
+        __syncthreads();
+    }
+
+    // Accumulator layout: (row g, cols 2t, 2t+1) and (row g + 8, same cols).
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = row0 + wm * WM + i * 16 + g + 8 * h;
+                if (r >= M) continue;
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    const int c = col0 + wn * WN + j * 8 + t * 2 + x;
+                    if (c < N) C[(long long)r * N + c] = acc[i][j][2 * h + x];
+                }
+            }
+#endif
+}
+
 #define SGEMM_PARAMS                                                                     \
     int M, int N, int K, const float* __restrict__ A, int sam, int sak,                  \
         const float* __restrict__ B, int sbk, int sbn, float* __restrict__ C, int sa_batch, \
@@ -258,6 +410,17 @@ SGEMM_KERNEL(64, 64)
 SGEMM_WIDE_KERNEL(64, 128)
 SGEMM_WIDE_KERNEL(128, 64)
 SGEMM_WIDE_KERNEL(128, 128)
+
+#define BGEMM_KERNEL(BM, BN)                                                         \
+    extern "C" __global__ void __launch_bounds__(256) bgemm_##BM##x##BN(SGEMM_PARAMS) \
+    {                                                                                \
+        bgemm_tile<BM, BN>(SGEMM_ARGS);                                              \
+    }
+
+BGEMM_KERNEL(64, 64)
+BGEMM_KERNEL(64, 128)
+BGEMM_KERNEL(128, 64)
+BGEMM_KERNEL(128, 128)
 
 // ---------------------------------------------------------------------------
 // Element-wise
@@ -373,6 +536,24 @@ extern "C" __global__ void unary(int op, int n, const float* a, float* out, floa
         default: y = 0.5f * x * (1.0f + tanhf(GELU_C * (x + GELU_A * x * x * x))); break;
     }
     out[i] = y;
+}
+
+// Bias add + GELU over rows of dim, bias broadcast over rows. With DY null:
+// out = gelu(x + b); otherwise the input gradient out = dy · gelu'(x + b).
+extern "C" __global__ void bias_gelu(int n, int dim, const float* __restrict__ X,
+                                     const float* __restrict__ B,
+                                     const float* __restrict__ DY, float* __restrict__ out)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = X[i] + B[i % dim];
+    const float t = tanhf(GELU_C * (x + GELU_A * x * x * x));
+    if (DY == nullptr) {
+        out[i] = 0.5f * x * (1.0f + t);
+    } else {
+        out[i] = DY[i] * (0.5f * (1.0f + t)
+                          + 0.5f * x * (1.0f - t * t) * GELU_C * (1.0f + 3.0f * GELU_A * x * x));
+    }
 }
 
 // out = g where x > 0, else 0
@@ -815,6 +996,16 @@ extern "C" __global__ void rmsprop_step(int n, float lr, float alpha, float eps,
 // four xor-shuffles within half a warp.
 // ---------------------------------------------------------------------------
 
+// Memory layout of the attention operands. Block y = b·heads + h works on
+// batch b, head h: Q, K, V (and dQ, dK, dV) rows start at b·q_bs (or
+// b·k_bs for K, V) + h·d and are `rs` apart; O and dO rows start at b·o_bs
+// + h·d and are `o_rs` apart. Contiguous [bh, t, d] tensors are heads = 1,
+// q_bs = tq·d, k_bs = tk·d, rs = d, o_bs = tq·d, o_rs = d; GPT's packed
+// [n, t, 3·D] projections (K and V passed at offsets D and 2·D) with a
+// [n, t, D] output are q_bs = k_bs = t·3D, rs = 3D, o_bs = t·D, o_rs = D.
+// L and Δ are always [bh, tq].
+#define ATTN_LAYOUT int heads, int q_bs, int k_bs, int rs, int o_bs, int o_rs
+
 #define ATT_BQ 64
 #define ATT_BK 32
 #define NEG_INF (-__int_as_float(0x7f800000))
@@ -834,7 +1025,7 @@ __device__ __forceinline__ float half_warp_sum(float v)
 }
 
 template <int DM>
-__device__ __forceinline__ void attn_fwd(int tq, int tk, int d, float scale, int causal,
+__device__ __forceinline__ void attn_fwd(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT,
                                          const float* __restrict__ Q,
                                          const float* __restrict__ K,
                                          const float* __restrict__ V, float* __restrict__ O,
@@ -846,19 +1037,19 @@ __device__ __forceinline__ void attn_fwd(int tq, int tk, int d, float scale, int
     __shared__ float Vs[ATT_BK][DM + 1];
     __shared__ float Ps[ATT_BK][ATT_BQ + 1];
 
-    const long long bh = blockIdx.y;
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
     const int q0 = blockIdx.x * ATT_BQ;
-    Q += bh * tq * d;
-    K += bh * tk * d;
-    V += bh * tk * d;
-    O += bh * tq * d;
+    Q += hb * q_bs + hoff;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
+    O += hb * o_bs + hoff;
     L += bh * tq;
     const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
     const int off = tk - tq;
 
     for (int i = tid; i < ATT_BQ * DM; i += 256) {
         int r = i / DM, c = i % DM, gr = q0 + r;
-        Qs[c][r] = (gr < tq && c < d) ? Q[(long long)gr * d + c] : 0.0f;
+        Qs[c][r] = (gr < tq && c < d) ? Q[(long long)gr * rs + c] : 0.0f;
     }
     float m[4], l[4], acc[4][CD];
 #pragma unroll
@@ -875,8 +1066,8 @@ __device__ __forceinline__ void attn_fwd(int tq, int tk, int d, float scale, int
         for (int i = tid; i < ATT_BK * DM; i += 256) {
             int r = i / DM, c = i % DM, gk = k0 + r;
             bool ok = gk < tk && c < d;
-            Ks[c][r] = ok ? K[(long long)gk * d + c] : 0.0f;
-            Vs[r][c] = ok ? V[(long long)gk * d + c] : 0.0f;
+            Ks[c][r] = ok ? K[(long long)gk * rs + c] : 0.0f;
+            Vs[r][c] = ok ? V[(long long)gk * rs + c] : 0.0f;
         }
         __syncthreads();
 
@@ -944,20 +1135,23 @@ __device__ __forceinline__ void attn_fwd(int tq, int tk, int d, float scale, int
 #pragma unroll
         for (int c = 0; c < CD; ++c) {
             int col = tx + 16 * c;
-            if (col < d) O[(long long)r * d + col] = acc[i][c] * inv;
+            if (col < d) O[(long long)r * o_rs + col] = acc[i][c] * inv;
         }
         if (tx == 0) L[r] = m[i] + logf(l[i]);
     }
 }
 
 // Δ[r] = Σ_c dO[r, c] · O[r, c], one thread per row.
-extern "C" __global__ void attn_bwd_delta(int rows, int d, const float* __restrict__ O,
+extern "C" __global__ void attn_bwd_delta(int rows, int d, int tq, int heads, int o_bs,
+                                          int o_rs, const float* __restrict__ O,
                                           const float* __restrict__ dO, float* __restrict__ D)
 {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
-    const float* o = O + (long long)r * d;
-    const float* g = dO + (long long)r * d;
+    const long long bh = r / tq;
+    const long long at = bh / heads * o_bs + bh % heads * d + (long long)(r % tq) * o_rs;
+    const float* o = O + at;
+    const float* g = dO + at;
     float acc = 0.0f;
     for (int c = 0; c < d; ++c) acc = fmaf(o[c], g[c], acc);
     D[r] = acc;
@@ -1008,16 +1202,16 @@ __device__ __forceinline__ void attn_bwd_tile(int q0, int c0, int tq, int tk, fl
 // zero-padding past n and d.
 template <int DM>
 __device__ __forceinline__ void attn_load_rows(float (*S)[DM + 1], const float* __restrict__ X,
-                                               int r0, int n, int d)
+                                               int r0, int n, int d, int stride)
 {
     for (int i = threadIdx.x; i < ATT_BK * DM; i += 256) {
         int r = i / DM, c = i % DM, gr = r0 + r;
-        S[r][c] = (gr < n && c < d) ? X[(long long)gr * d + c] : 0.0f;
+        S[r][c] = (gr < n && c < d) ? X[(long long)gr * stride + c] : 0.0f;
     }
 }
 
 template <int DM>
-__device__ __forceinline__ void attn_bwd_kv(int tq, int tk, int d, float scale, int causal,
+__device__ __forceinline__ void attn_bwd_kv(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT,
                                             const float* __restrict__ Q,
                                             const float* __restrict__ K,
                                             const float* __restrict__ V,
@@ -1032,20 +1226,20 @@ __device__ __forceinline__ void attn_bwd_kv(int tq, int tk, int d, float scale, 
     __shared__ float Ps[ATT_BK][ATT_BK + 1], dSs[ATT_BK][ATT_BK + 1];
     __shared__ float Ls[ATT_BK], Ds[ATT_BK];
 
-    const long long bh = blockIdx.y;
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
     const int c0 = blockIdx.x * ATT_BK;
-    Q += bh * tq * d;
-    dO += bh * tq * d;
+    Q += hb * q_bs + hoff;
+    dO += hb * o_bs + hoff;
     L += bh * tq;
     D += bh * tq;
-    K += bh * tk * d;
-    V += bh * tk * d;
-    dK += bh * tk * d;
-    dV += bh * tk * d;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
+    dK += hb * k_bs + hoff;
+    dV += hb * k_bs + hoff;
     const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
 
-    attn_load_rows<DM>(Ks, K, c0, tk, d);
-    attn_load_rows<DM>(Vs, V, c0, tk, d);
+    attn_load_rows<DM>(Ks, K, c0, tk, d, rs);
+    attn_load_rows<DM>(Vs, V, c0, tk, d, rs);
     float dk[2][CD], dv[2][CD];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -1056,8 +1250,8 @@ __device__ __forceinline__ void attn_bwd_kv(int tq, int tk, int d, float scale, 
     const int first = causal ? max(0, c0 - (tk - tq)) / ATT_BK * ATT_BK : 0;
     for (int q0 = first; q0 < tq; q0 += ATT_BK) {
         __syncthreads();
-        attn_load_rows<DM>(Qs, Q, q0, tq, d);
-        attn_load_rows<DM>(dOs, dO, q0, tq, d);
+        attn_load_rows<DM>(Qs, Q, q0, tq, d, rs);
+        attn_load_rows<DM>(dOs, dO, q0, tq, d, o_rs);
         if (tid < ATT_BK) {
             Ls[tid] = q0 + tid < tq ? L[q0 + tid] : 0.0f;
             Ds[tid] = q0 + tid < tq ? D[q0 + tid] : 0.0f;
@@ -1093,15 +1287,15 @@ __device__ __forceinline__ void attn_bwd_kv(int tq, int tk, int d, float scale, 
         for (int c = 0; c < CD; ++c) {
             int col = tx + 16 * c;
             if (col < d) {
-                dK[(long long)r * d + col] = dk[i][c] * scale;
-                dV[(long long)r * d + col] = dv[i][c];
+                dK[(long long)r * rs + col] = dk[i][c] * scale;
+                dV[(long long)r * rs + col] = dv[i][c];
             }
         }
     }
 }
 
 template <int DM>
-__device__ __forceinline__ void attn_bwd_q(int tq, int tk, int d, float scale, int causal,
+__device__ __forceinline__ void attn_bwd_q(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT,
                                            const float* __restrict__ Q,
                                            const float* __restrict__ K,
                                            const float* __restrict__ V,
@@ -1115,19 +1309,19 @@ __device__ __forceinline__ void attn_bwd_q(int tq, int tk, int d, float scale, i
     __shared__ float Ps[ATT_BK][ATT_BK + 1], dSs[ATT_BK][ATT_BK + 1];
     __shared__ float Ls[ATT_BK], Ds[ATT_BK];
 
-    const long long bh = blockIdx.y;
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
     const int q0 = blockIdx.x * ATT_BK;
-    Q += bh * tq * d;
-    dO += bh * tq * d;
-    dQ += bh * tq * d;
+    Q += hb * q_bs + hoff;
+    dO += hb * o_bs + hoff;
+    dQ += hb * q_bs + hoff;
     L += bh * tq;
     D += bh * tq;
-    K += bh * tk * d;
-    V += bh * tk * d;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
     const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
 
-    attn_load_rows<DM>(Qs, Q, q0, tq, d);
-    attn_load_rows<DM>(dOs, dO, q0, tq, d);
+    attn_load_rows<DM>(Qs, Q, q0, tq, d, rs);
+    attn_load_rows<DM>(dOs, dO, q0, tq, d, o_rs);
     if (tid < ATT_BK) {
         Ls[tid] = q0 + tid < tq ? L[q0 + tid] : 0.0f;
         Ds[tid] = q0 + tid < tq ? D[q0 + tid] : 0.0f;
@@ -1141,8 +1335,8 @@ __device__ __forceinline__ void attn_bwd_q(int tq, int tk, int d, float scale, i
     const int k_end = causal ? min(tk, (tk - tq) + q0 + ATT_BK) : tk;
     for (int c0 = 0; c0 < k_end; c0 += ATT_BK) {
         __syncthreads();
-        attn_load_rows<DM>(Ks, K, c0, tk, d);
-        attn_load_rows<DM>(Vs, V, c0, tk, d);
+        attn_load_rows<DM>(Ks, K, c0, tk, d, rs);
+        attn_load_rows<DM>(Vs, V, c0, tk, d, rs);
         __syncthreads();
         attn_bwd_tile<DM>(q0, c0, tq, tk, scale, causal, Qs, dOs, Ks, Vs, Ls, Ds, Ps, dSs);
         __syncthreads();
@@ -1167,32 +1361,503 @@ __device__ __forceinline__ void attn_bwd_q(int tq, int tk, int d, float scale, i
 #pragma unroll
         for (int x = 0; x < CD; ++x) {
             int col = tx + 16 * x;
-            if (col < d) dQ[(long long)r * d + col] = dq[i][x] * scale;
+            if (col < d) dQ[(long long)r * rs + col] = dq[i][x] * scale;
         }
     }
 }
 
 #define ATTN_KERNELS(DM)                                                                      \
     extern "C" __global__ void __launch_bounds__(256)                                         \
-        attn_fwd_##DM(int tq, int tk, int d, float scale, int causal, const float* Q,          \
+        attn_fwd_##DM(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* Q,          \
                       const float* K, const float* V, float* O, float* L)                       \
     {                                                                                         \
-        attn_fwd<DM>(tq, tk, d, scale, causal, Q, K, V, O, L);                                \
+        attn_fwd<DM>(tq, tk, d, scale, causal, heads, q_bs, k_bs, rs, o_bs, o_rs, Q, K, V, O, L);                                \
     }                                                                                         \
     extern "C" __global__ void __launch_bounds__(256)                                         \
-        attn_bwd_kv_##DM(int tq, int tk, int d, float scale, int causal, const float* Q,       \
+        attn_bwd_kv_##DM(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* Q,       \
                          const float* K, const float* V, const float* dO, const float* L,      \
                          const float* D, float* dK, float* dV)                                 \
     {                                                                                         \
-        attn_bwd_kv<DM>(tq, tk, d, scale, causal, Q, K, V, dO, L, D, dK, dV);                 \
+        attn_bwd_kv<DM>(tq, tk, d, scale, causal, heads, q_bs, k_bs, rs, o_bs, o_rs, Q, K, V, dO, L, D, dK, dV);                 \
     }                                                                                         \
     extern "C" __global__ void __launch_bounds__(256)                                         \
-        attn_bwd_q_##DM(int tq, int tk, int d, float scale, int causal, const float* Q,        \
+        attn_bwd_q_##DM(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* Q,        \
                         const float* K, const float* V, const float* dO, const float* L,       \
                         const float* D, float* dQ)                                             \
     {                                                                                         \
-        attn_bwd_q<DM>(tq, tk, d, scale, causal, Q, K, V, dO, L, D, dQ);                      \
+        attn_bwd_q<DM>(tq, tk, d, scale, causal, heads, q_bs, k_bs, rs, o_bs, o_rs, Q, K, V, dO, L, D, dQ);                      \
     }
 
 ATTN_KERNELS(32)
 ATTN_KERNELS(64)
+
+// ---------------------------------------------------------------------------
+// Fused attention on BF16 tensor cores (head size 64; used with
+// MatmulPrecision::Bf16). Same contract as attn_fwd/attn_bwd_* above.
+//
+// 128 threads = 4 warps; each warp owns 16 rows of a 64-row block (query
+// rows in the forward and dQ kernels, key rows in the dK/dV kernel) and
+// multiplies with mma.sync m16n8k16 (BF16 in, FP32 accumulate). Softmax
+// statistics, masking, L and Δ stay in FP32. As in FlashAttention-2, a
+// score tile computed into accumulator registers is reused directly as
+// the A operand of the next product (the m16n8 accumulator layout of two
+// adjacent tiles is exactly the m16k16 A-fragment layout), so P and dS
+// never pass through shared memory.
+//
+// Shared tiles are [64][72] halves: rows of 64 plus 8 padding, so the
+// 32-bit fragment loads of a warp fall in distinct banks.
+// ---------------------------------------------------------------------------
+
+#define TC_LD 72
+
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi)
+{
+#if __CUDA_ARCH__ >= 800
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
+                                         unsigned b1)
+{
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ unsigned ld32(const unsigned short* p)
+{
+    return *reinterpret_cast<const unsigned*>(p);
+}
+
+// Rows [r0, r0 + 64) of X ([n][64] FP32) as BF16 into S[row][col] and/or
+// transposed into T[col][row]; rows past n become zero.
+__device__ __forceinline__ void tc_load(unsigned short (*S)[TC_LD], unsigned short (*T)[TC_LD],
+                                        const float* __restrict__ X, int r0, int n, int stride)
+{
+    for (int i = threadIdx.x; i < 64 * 64; i += 128) {
+        int r = i / 64, c = i % 64;
+        unsigned short h = to_bf16(r0 + r < n ? X[(long long)(r0 + r) * stride + c] : 0.0f);
+        if (S) S[r][c] = h;
+        if (T) T[c][r] = h;
+    }
+}
+
+// A fragment (rows row0.., k k0..) from a [row][k] tile.
+__device__ __forceinline__ void tc_frag_a(unsigned (&a)[4], unsigned short (*S)[TC_LD], int row0,
+                                          int k0)
+{
+    const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+    a[0] = ld32(&S[row0 + g][k0 + t * 2]);
+    a[1] = ld32(&S[row0 + g + 8][k0 + t * 2]);
+    a[2] = ld32(&S[row0 + g][k0 + t * 2 + 8]);
+    a[3] = ld32(&S[row0 + g + 8][k0 + t * 2 + 8]);
+}
+
+// c[16 rows][n-tiles n0/8..] += A(16 × 64, k-fragments a[4]) · Bᵀ where
+// B rows (the n index) come from M[n][k].
+__device__ __forceinline__ void tc_mul_nt(float (*c)[4], const unsigned (*a)[4],
+                                          unsigned short (*M)[TC_LD])
+{
+    const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            mma_bf16(c[j], a[kk], ld32(&M[j * 8 + g][kk * 16 + t * 2]),
+                     ld32(&M[j * 8 + g][kk * 16 + t * 2 + 8]));
+}
+
+// c[16 × 64] += P(16 × 64, from accumulator tiles p) · B where B[k][n]
+// is read from Mt[n][k] (k = the 64 columns of p).
+__device__ __forceinline__ void tc_mul_acc(float (*c)[4], float (*p)[4],
+                                           unsigned short (*Mt)[TC_LD])
+{
+    const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const unsigned a[4] = {
+            pack_bf16(p[2 * kk][0], p[2 * kk][1]),
+            pack_bf16(p[2 * kk][2], p[2 * kk][3]),
+            pack_bf16(p[2 * kk + 1][0], p[2 * kk + 1][1]),
+            pack_bf16(p[2 * kk + 1][2], p[2 * kk + 1][3]),
+        };
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            mma_bf16(c[j], a, ld32(&Mt[j * 8 + g][kk * 16 + t * 2]),
+                     ld32(&Mt[j * 8 + g][kk * 16 + t * 2 + 8]));
+    }
+}
+
+__device__ __forceinline__ void tc_zero(float (*c)[4])
+{
+#pragma unroll
+    for (int j = 0; j < 8; ++j) c[j][0] = c[j][1] = c[j][2] = c[j][3] = 0.0f;
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    attn_fwd_tc(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* __restrict__ Q,
+                const float* __restrict__ K, const float* __restrict__ V, float* __restrict__ O,
+                float* __restrict__ L)
+{
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short Qs[64][TC_LD], Ks[64][TC_LD], Vt[64][TC_LD];
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
+    const int q0 = blockIdx.x * 64;
+    Q += hb * q_bs + hoff;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
+    O += hb * o_bs + hoff;
+    L += bh * tq;
+    const int warp = threadIdx.x / 32, g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+    const int off = tk - tq;
+
+    tc_load(Qs, nullptr, Q, q0, tq, rs);
+    __syncthreads();
+    unsigned qa[4][4];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) tc_frag_a(qa[kk], Qs, warp * 16, kk * 16);
+
+    float m[2] = {NEG_INF, NEG_INF}, l[2] = {0.0f, 0.0f}, o[8][4];
+    tc_zero(o);
+    const int k_end = causal ? min(tk, off + q0 + 64) : tk;
+    for (int k0 = 0; k0 < k_end; k0 += 64) {
+        __syncthreads();
+        tc_load(Ks, nullptr, K, k0, tk, rs);
+        tc_load(nullptr, Vt, V, k0, tk, rs);
+        __syncthreads();
+        float s[8][4];
+        tc_zero(s);
+        tc_mul_nt(s, qa, Ks);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = q0 + warp * 16 + g + 8 * h;
+            float mx = NEG_INF;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    const int c = k0 + j * 8 + t * 2 + x;
+                    const bool ok = c < tk && (!causal || c <= off + r);
+                    float v = ok ? s[j][2 * h + x] * scale : NEG_INF;
+                    s[j][2 * h + x] = v;
+                    mx = fmaxf(mx, v);
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float m_new = fmaxf(m[h], mx);
+            const float alpha = m_new == NEG_INF ? 1.0f : expf(m[h] - m_new);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    float v = s[j][2 * h + x];
+                    float p = v == NEG_INF ? 0.0f : expf(v - m_new);
+                    s[j][2 * h + x] = p;
+                    sum += p;
+                }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            l[h] = l[h] * alpha + sum;
+            m[h] = m_new;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                o[j][2 * h] *= alpha;
+                o[j][2 * h + 1] *= alpha;
+            }
+        }
+        tc_mul_acc(o, s, Vt);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = q0 + warp * 16 + g + 8 * h;
+        if (r >= tq) continue;
+        const float inv = 1.0f / l[h];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) O[(long long)r * o_rs + j * 8 + t * 2 + x] = o[j][2 * h + x] * inv;
+        if (t == 0) L[r] = m[h] + logf(l[h]);
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    attn_bwd_kv_tc(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* __restrict__ Q,
+                   const float* __restrict__ K, const float* __restrict__ V,
+                   const float* __restrict__ dO, const float* __restrict__ L,
+                   const float* __restrict__ D, float* __restrict__ dK, float* __restrict__ dV)
+{
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short Qs[64][TC_LD], Qt[64][TC_LD];
+    __shared__ __align__(16) unsigned short Gs[64][TC_LD], Gt[64][TC_LD];
+    __shared__ float Ls[64], Ds[64];
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
+    const int c0 = blockIdx.x * 64;
+    Q += hb * q_bs + hoff;
+    dO += hb * o_bs + hoff;
+    L += bh * tq;
+    D += bh * tq;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
+    dK += hb * k_bs + hoff;
+    dV += hb * k_bs + hoff;
+    const int warp = threadIdx.x / 32, g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+    const int off = tk - tq;
+
+    // This warp's 16 key and value rows, as A fragments (via Qs / Gs).
+    tc_load(Qs, nullptr, K, c0, tk, rs);
+    tc_load(Gs, nullptr, V, c0, tk, rs);
+    __syncthreads();
+    unsigned ka[4][4], va[4][4];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        tc_frag_a(ka[kk], Qs, warp * 16, kk * 16);
+        tc_frag_a(va[kk], Gs, warp * 16, kk * 16);
+    }
+    float dk[8][4], dv[8][4];
+    tc_zero(dk);
+    tc_zero(dv);
+
+    const int first = causal ? max(0, c0 - off) / 64 * 64 : 0;
+    for (int q0 = first; q0 < tq; q0 += 64) {
+        __syncthreads();
+        tc_load(Qs, Qt, Q, q0, tq, rs);
+        tc_load(Gs, Gt, dO, q0, tq, o_rs);
+        if (threadIdx.x < 64) {
+            const int q = q0 + threadIdx.x;
+            Ls[threadIdx.x] = q < tq ? L[q] : 0.0f;
+            Ds[threadIdx.x] = q < tq ? D[q] : 0.0f;
+        }
+        __syncthreads();
+        // Sᵀ = K·Qᵀ and dPᵀ = V·dOᵀ: rows are keys, columns queries.
+        float s[8][4], dp[8][4];
+        tc_zero(s);
+        tc_zero(dp);
+        tc_mul_nt(s, ka, Qs);
+        tc_mul_nt(dp, va, Gs);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    const int key = c0 + warp * 16 + g + 8 * h, lq = j * 8 + t * 2 + x,
+                              q = q0 + lq;
+                    const bool ok = key < tk && q < tq && (!causal || key <= off + q);
+                    const float p = ok ? expf(s[j][2 * h + x] * scale - Ls[lq]) : 0.0f;
+                    s[j][2 * h + x] = p;
+                    dp[j][2 * h + x] = p * (dp[j][2 * h + x] - Ds[lq]);
+                }
+        // dV += Pᵀ·dO, dK += dSᵀ·Q (scaled at the end).
+        tc_mul_acc(dv, s, Gt);
+        tc_mul_acc(dk, dp, Qt);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = c0 + warp * 16 + g + 8 * h;
+        if (r >= tk) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const long long i = (long long)r * rs + j * 8 + t * 2 + x;
+                dK[i] = dk[j][2 * h + x] * scale;
+                dV[i] = dv[j][2 * h + x];
+            }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    attn_bwd_q_tc(int tq, int tk, int d, float scale, int causal, ATTN_LAYOUT, const float* __restrict__ Q,
+                  const float* __restrict__ K, const float* __restrict__ V,
+                  const float* __restrict__ dO, const float* __restrict__ L,
+                  const float* __restrict__ D, float* __restrict__ dQ)
+{
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short Ks[64][TC_LD], Kt[64][TC_LD], Vs[64][TC_LD];
+    const long long bh = blockIdx.y, hb = bh / heads, hoff = bh % heads * d;
+    const int q0 = blockIdx.x * 64;
+    Q += hb * q_bs + hoff;
+    dO += hb * o_bs + hoff;
+    dQ += hb * q_bs + hoff;
+    L += bh * tq;
+    D += bh * tq;
+    K += hb * k_bs + hoff;
+    V += hb * k_bs + hoff;
+    const int warp = threadIdx.x / 32, g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+    const int off = tk - tq;
+
+    // This warp's 16 query and output-gradient rows, as A fragments.
+    tc_load(Ks, nullptr, Q, q0, tq, rs);
+    tc_load(Vs, nullptr, dO, q0, tq, o_rs);
+    __syncthreads();
+    unsigned qa[4][4], ga[4][4];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        tc_frag_a(qa[kk], Ks, warp * 16, kk * 16);
+        tc_frag_a(ga[kk], Vs, warp * 16, kk * 16);
+    }
+    float lr[2], dr[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = q0 + warp * 16 + g + 8 * h;
+        lr[h] = r < tq ? L[r] : 0.0f;
+        dr[h] = r < tq ? D[r] : 0.0f;
+    }
+    float dq[8][4];
+    tc_zero(dq);
+
+    const int k_end = causal ? min(tk, off + q0 + 64) : tk;
+    for (int c0 = 0; c0 < k_end; c0 += 64) {
+        __syncthreads();
+        tc_load(Ks, Kt, K, c0, tk, rs);
+        tc_load(Vs, nullptr, V, c0, tk, rs);
+        __syncthreads();
+        float s[8][4], dp[8][4];
+        tc_zero(s);
+        tc_zero(dp);
+        tc_mul_nt(s, qa, Ks);
+        tc_mul_nt(dp, ga, Vs);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    const int r = q0 + warp * 16 + g + 8 * h, c = c0 + j * 8 + t * 2 + x;
+                    const bool ok = r < tq && c < tk && (!causal || c <= off + r);
+                    const float p = ok ? expf(s[j][2 * h + x] * scale - lr[h]) : 0.0f;
+                    s[j][2 * h + x] = p * (dp[j][2 * h + x] - dr[h]);
+                }
+        // dQ += dS·K (scaled at the end).
+        tc_mul_acc(dq, s, Kt);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int r = q0 + warp * 16 + g + 8 * h;
+        if (r >= tq) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int x = 0; x < 2; ++x)
+                dQ[(long long)r * rs + j * 8 + t * 2 + x] = dq[j][2 * h + x] * scale;
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Layer norm (fused): one warp per row of `dim`, 8 rows per 256-thread
+// block. Statistics in two passes (mean, then the variance around it) for
+// accuracy; the row stays in L1 between passes.
+//
+// Backward: dx = rstd · (ĝ − mean(ĝ) − x̂ · mean(ĝ·x̂)) with ĝ = dy·γ, one
+// warp per row; dγ = Σ dy·x̂ and dβ = Σ dy over rows, deterministically:
+// blocks of 32 columns × 8 row lanes write per-chunk partial sums (in a
+// fixed order), which reduce_strided then adds up.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float warp_sum(float v)
+{
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+extern "C" __global__ void layer_norm_fwd(int rows, int dim, float eps,
+                                          const float* __restrict__ X,
+                                          const float* __restrict__ G,
+                                          const float* __restrict__ B, float* __restrict__ Y,
+                                          float* __restrict__ M, float* __restrict__ R)
+{
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const float* x = X + (long long)row * dim;
+    float s = 0.0f;
+    for (int c = lane; c < dim; c += 32) s += x[c];
+    const float mean = warp_sum(s) / dim;
+    float v = 0.0f;
+    for (int c = lane; c < dim; c += 32) {
+        float d = x[c] - mean;
+        v = fmaf(d, d, v);
+    }
+    const float rstd = rsqrtf(warp_sum(v) / dim + eps);
+    float* y = Y + (long long)row * dim;
+    for (int c = lane; c < dim; c += 32) y[c] = fmaf((x[c] - mean) * rstd, G[c], B[c]);
+    if (lane == 0) {
+        M[row] = mean;
+        R[row] = rstd;
+    }
+}
+
+extern "C" __global__ void layer_norm_bwd_dx(int rows, int dim, const float* __restrict__ X,
+                                             const float* __restrict__ G,
+                                             const float* __restrict__ M,
+                                             const float* __restrict__ R,
+                                             const float* __restrict__ DY,
+                                             float* __restrict__ DX)
+{
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const float* x = X + (long long)row * dim;
+    const float* dy = DY + (long long)row * dim;
+    const float mean = M[row], rstd = R[row];
+    float sum = 0.0f, dot = 0.0f;
+    for (int c = lane; c < dim; c += 32) {
+        const float gh = dy[c] * G[c];
+        sum += gh;
+        dot = fmaf(gh, (x[c] - mean) * rstd, dot);
+    }
+    sum = warp_sum(sum) / dim;
+    dot = warp_sum(dot) / dim;
+    float* dx = DX + (long long)row * dim;
+    for (int c = lane; c < dim; c += 32)
+        dx[c] = rstd * (dy[c] * G[c] - sum - (x[c] - mean) * rstd * dot);
+}
+
+#define LN_CHUNK 64
+
+// Partial dγ, dβ: block (column group blockIdx.x, row chunk blockIdx.y)
+// writes PG/PB[chunk·dim + col].
+extern "C" __global__ void layer_norm_bwd_params(int rows, int dim, const float* __restrict__ X,
+                                                 const float* __restrict__ M,
+                                                 const float* __restrict__ R,
+                                                 const float* __restrict__ DY,
+                                                 float* __restrict__ PG, float* __restrict__ PB)
+{
+    __shared__ float sg[8][33], sb[8][33];
+    const int lc = threadIdx.x % 32, ly = threadIdx.x / 32;
+    const int col = blockIdx.x * 32 + lc, chunk = blockIdx.y;
+    const int r0 = chunk * LN_CHUNK, r1 = min(rows, r0 + LN_CHUNK);
+    float g = 0.0f, b = 0.0f;
+    if (col < dim)
+        for (int r = r0 + ly; r < r1; r += 8) {
+            const long long i = (long long)r * dim + col;
+            const float dy = DY[i];
+            g = fmaf(dy, (X[i] - M[r]) * R[r], g);
+            b += dy;
+        }
+    sg[ly][lc] = g;
+    sb[ly][lc] = b;
+    __syncthreads();
+    if (ly == 0 && col < dim) {
+        float tg = 0.0f, tb = 0.0f;
+#pragma unroll
+        for (int y = 0; y < 8; ++y) {
+            tg += sg[y][lc];
+            tb += sb[y][lc];
+        }
+        PG[(long long)chunk * dim + col] = tg;
+        PB[(long long)chunk * dim + col] = tb;
+    }
+}

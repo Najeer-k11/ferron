@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::io;
 
 use ferron_autograd::{Var, no_grad};
-use ferron_nn::{LayerNorm, Linear, Module, attention};
+use ferron_nn::{LayerNorm, Linear, Module, attention, flat_matmul, packed_attention};
 use ferron_tensor::safetensors::SafeTensors;
 use ferron_tensor::{Rng, Tensor};
 
@@ -355,7 +355,7 @@ impl Gpt2 {
         for (l, b) in self.blocks.iter().enumerate() {
             let layer_cache = cache.as_deref_mut().map(|c| &mut c.layers[l]);
             x = x.add(&self.attention(b, &b.ln_1.forward(&x), layer_cache));
-            let h = b.c_fc.forward(&b.ln_2.forward(&x)).gelu();
+            let h = b.c_fc.forward_gelu(&b.ln_2.forward(&x));
             x = x.add(&b.mlp_proj.forward(&h));
         }
         if let Some(c) = cache {
@@ -370,6 +370,11 @@ impl Gpt2 {
         let (n, t, d) = (s[0], s[1], s[2]);
         let heads = self.config.n_head;
         let qkv = b.c_attn.forward(x);
+        if cache.is_none() {
+            // Training and plain scoring: attention reads the packed
+            // projection directly and writes the merged heads.
+            return b.attn_proj.forward(&packed_attention(&qkv, heads, true));
+        }
         let split = |i: usize| {
             qkv.narrow(-1, i * d, d)
                 .reshape(&[n, t, heads, d / heads])
@@ -399,7 +404,7 @@ impl Gpt2 {
     /// Projects hidden states onto the vocabulary with the tied embedding:
     /// `[…, n_embd]` → `[…, vocab_size]`.
     pub fn lm_head(&self, hidden: &Var) -> Var {
-        hidden.matmul_nt(&self.wte)
+        flat_matmul(hidden, &self.wte, true)
     }
 
     /// Next-token logits `[batch, T, vocab_size]` for every position.

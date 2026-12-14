@@ -279,6 +279,66 @@ pub enum DeviceOp<'a> {
         scale: f32,
         causal: bool,
     },
+    /// Causal (or full) attention straight from a packed projection
+    /// `qkv` `[n, t, 3·heads·d]` (Q, K, V side by side, heads within each;
+    /// see [`Tensor::packed_attention`]). Outputs the heads side by side,
+    /// `[n, t, heads·d]`, and the log-sum-exp `[n, heads, t]`.
+    PackedAttention {
+        qkv: &'a DeviceBuffer,
+        n: usize,
+        t: usize,
+        heads: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+    },
+    /// Gradient of [`PackedAttention`](DeviceOp::PackedAttention) with
+    /// respect to `qkv`, in its packed layout.
+    PackedAttentionBackward {
+        qkv: &'a DeviceBuffer,
+        out: &'a DeviceBuffer,
+        lse: &'a DeviceBuffer,
+        grad: &'a DeviceBuffer,
+        n: usize,
+        t: usize,
+        heads: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+    },
+    /// Layer norm of `rows` rows of `dim` (see [`Tensor::layer_norm`]).
+    /// Outputs the normalized, scaled and shifted rows (`rows·dim`), and
+    /// per row the mean and `1/√(var + eps)` (`rows` each).
+    LayerNorm {
+        x: &'a DeviceBuffer,
+        gamma: &'a DeviceBuffer,
+        beta: &'a DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    },
+    /// Gradients of [`LayerNorm`](DeviceOp::LayerNorm) given the saved
+    /// statistics and the output gradient: `dx` (`rows·dim`), `dγ` and
+    /// `dβ` (`dim` each).
+    LayerNormBackward {
+        x: &'a DeviceBuffer,
+        gamma: &'a DeviceBuffer,
+        mean: &'a DeviceBuffer,
+        rstd: &'a DeviceBuffer,
+        grad: &'a DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    },
+    /// `gelu(x + bias)` for `rows` rows of `dim`, the bias broadcast over
+    /// rows (see [`Tensor::bias_gelu`]); with `grad`, its input gradient
+    /// `grad · gelu′(x + bias)` instead. Outputs `rows·dim`.
+    BiasGelu {
+        x: &'a DeviceBuffer,
+        bias: &'a DeviceBuffer,
+        grad: Option<&'a DeviceBuffer>,
+        rows: usize,
+        dim: usize,
+    },
     /// One optimizer update; outputs the new parameter followed by the new
     /// state buffers (`rule.state_len()` of them).
     Step {
@@ -492,7 +552,11 @@ impl Tensor {
     }
 
     /// Runs a single-output op and wraps the result.
-    fn run1(backend: Arc<dyn Backend>, op: &DeviceOp<'_>, shape: Vec<usize>) -> Option<Tensor> {
+    pub(crate) fn run1(
+        backend: Arc<dyn Backend>,
+        op: &DeviceOp<'_>,
+        shape: Vec<usize>,
+    ) -> Option<Tensor> {
         let buffer = backend.run(op)?.into_iter().next()?;
         Some(Tensor::from_device(backend, buffer, shape))
     }

@@ -1,7 +1,7 @@
 //! Measures where a training micro-step spends its time: wall time, CPU
 //! time of the whole process, and host↔device copies.
 //!
-//! cargo run --release -p coder --example step_profile [-- --preset small --steps 8]
+//! cargo run --release -p coder --example step_profile [-- --preset small --steps 8 --bf16]
 //!
 //! CPU time well above wall time means CPU threads are busy alongside the
 //! GPU (host-side tensor work); many uploads mean data is being rebuilt on
@@ -44,6 +44,9 @@ fn main() {
     .expect("preset");
     let model = Gpt2::new(config, &mut Rng::new(0));
     let gpu = Device::new(0).expect("a CUDA GPU");
+    if args.flag("--bf16") {
+        assert!(gpu.set_matmul_precision(ferron_cuda::MatmulPrecision::Bf16));
+    }
     model.to_device(&gpu);
     let params = model.parameters();
 
