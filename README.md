@@ -38,15 +38,19 @@ for (x, y) in DataLoader::new(&train, 64).shuffle(0).iter() {
 ## Architecture
 
 ```
+coder               a Dart code-completion GPT trained from scratch, a local
+│                   completion server and a VS Code extension (see below)
 storyteller         a small GPT trained from scratch on TinyStories (see below)
 ferron              facade: re-exports, prelude, examples
 ├── ferron-models   GPT-2 (loads Hugging Face safetensors checkpoints),
-│                   KV-cached generation, greedy / top-k sampling
+│                   fused attention, KV-cached generation, greedy / top-k
+│                   sampling
 ├── ferron-text     byte-level BPE tokenizer (GPT-2 vocab.json/merges.txt),
 │                   hand-written equivalent of GPT-2's pre-tokenizer regex,
 │                   BPE vocabulary trainer
 ├── ferron-cuda     GPU backend: own CUDA driver/NVRTC bindings (dlopen),
-│                   hand-written kernels, GpuTensor, transparent matmul offload
+│                   hand-written kernels (SGEMM, BF16 tensor-core GEMM and
+│                   attention, fused LayerNorm), GpuTensor, matmul offload
 ├── ferron-plot     training history (CSV), line charts, heatmaps /
 │                   confusion matrices → SVG or interactive HTML
 ├── ferron-ml       linear/ridge & logistic regression, k-means++, PCA,
@@ -56,8 +60,9 @@ ferron              facade: re-exports, prelude, examples
 │                   saving/restoring Adam state for exact resume
 ├── ferron-nn       Module trait (train/eval, buffers), Linear, Conv2d,
 │                   Max/AvgPool2d, Dropout, BatchNorm, LayerNorm, Embedding,
-│                   RNN, LSTM, GELU, multi-head attention, Transformer encoder and
-│                   decoder blocks, padding masks, losses, init, save/load
+│                   RNN, LSTM, GELU (fused with the bias add), multi-head and
+│                   fused attention, Transformer encoder and decoder blocks,
+│                   padding masks, losses, init, save/load
 ├── ferron-data     Dataset, DataLoader, IDX/MNIST & CSV readers,
 │                   StandardScaler, train/test split
 ├── ferron-autograd reverse-mode autodiff, no_grad, custom ops, gradcheck
@@ -151,6 +156,56 @@ What makes small models fast on the GPU:
 - **Cheap broadcasting.** Element-wise kernels index through a fully
   unrolled stride loop that stays in registers, with a direct path for
   same-shape operands.
+
+What makes transformers fast on the GPU:
+
+- **Wide-tile SGEMM.** Dimensions of 96 and up use 64×128, 128×64 or
+  128×128 tiles with 8×8 outputs per thread and `float4` shared-memory
+  reads: 3.0 → 5.9 TFLOP/s on GPT training shapes
+  (`bench_gemm_shapes`).
+- **Fused attention.** `Tensor::attention` runs an online-softmax forward
+  that never stores the score matrix and skips tiles past the causal
+  diagonal, and a deterministic two-kernel backward that recomputes the
+  probabilities from the saved log-sum-exp. It reads Q, K and V straight
+  from the fused QKV projection and writes the heads merged, so there are
+  no split or merge copies; queries may be the last positions of a longer
+  key/value cache. On the CPU the same op runs as ordinary tensor ops.
+- **Fused LayerNorm and bias + GELU.** One kernel forward, one for the
+  input gradient plus a deterministic chunked reduction for the parameter
+  gradients.
+- **An idle CPU.** The CUDA context blocks instead of spin-waiting while
+  the GPU works (the driver default kept one core at full clock for the
+  whole of training; `FERRON_CUDA_SPIN=1` restores it), cross-entropy
+  gathers target log-probabilities instead of building a dense one-hot
+  matrix on the host, and embedding gradients group only the rows they
+  touch.
+
+#### Mixed precision (BF16)
+
+Like PyTorch's `set_float32_matmul_precision`, BF16 is opt-in and only
+changes how matrix products are computed: tensors, master weights and Adam
+state stay FP32; GEMM and attention inputs are rounded to BF16 inside the
+kernels (`mma.sync` tensor-core instructions) and accumulate in FP32. BF16
+has FP32's exponent range, so no loss scaling is needed.
+
+```rust
+use ferron::cuda::MatmulPrecision;
+gpu.set_matmul_precision(MatmulPrecision::Bf16); // false before compute capability 8.0
+```
+
+One training micro-step of a 17.3M-parameter GPT (2 × 1024 tokens, 16k
+vocabulary) on an RTX 4060 Laptop GPU:
+
+| | ms | tokens/s |
+|---|---|---|
+| FP32, before the changes above | 154 | 13,300 |
+| FP32 | 69 | 29,700 |
+| BF16 tensor cores | 33 | 62,000 |
+
+Two 150-step runs from the same seed track each other within 0.01 loss
+(final validation 5.388 BF16 vs 5.381 FP32). Tensors themselves are still
+FP32; a BF16 tensor type that would halve activation memory is not done
+yet.
 
 For hand-tuned pipelines, `GpuTensor` exposes the kernels directly
 (`mnist_gpu` trains an MLP with a hand-written backward pass at 0.1 s per
@@ -294,7 +349,8 @@ training while the GPU is above 70 °C or the CPU above 85 °C
 every evaluation.
 
 Measured throughput on an RTX 4060 Laptop GPU (8 GB), FP32, 512-token
-context, before any temperature pauses:
+context, before any temperature pauses (measured before the GPU speed-ups
+and BF16 described above):
 
 | preset | parameters | tokens/s | 20,000 steps (328M tokens) |
 |---|---|---|---|
@@ -303,6 +359,51 @@ context, before any temperature pauses:
 
 No model has been trained to completion yet, and the `generate`
 binary is still to come.
+
+### Code completion in VS Code: `coder`
+
+`coder/` trains a small GPT on Dart and serves it as inline completions in
+VS Code, entirely on the local machine:
+
+```sh
+cargo run --release -p coder --bin collect     # gather Dart sources
+cargo run --release -p coder --bin prepare     # 16k-token code BPE + token files
+cargo run --release -p coder --bin train -- --stage pretrain --bf16
+cargo run --release -p coder --bin train -- --stage finetune --bf16 --eval-every 25
+cargo run --release -p coder --bin serve       # http://127.0.0.1:8737
+coder/vscode/build_vsix.sh --install           # the Ferron Coder extension
+```
+
+- **`collect`** gathers public code (the Flutter SDK and the newest version
+  of each pub-cache package) and your own projects into corpora, one file
+  per example headed `// file: <package>/<path>`. Generated files, data
+  files, files containing credentials and duplicates are skipped;
+  `files.tsv` records every file's fate. 10% of your files are held out.
+- **`train`** pretrains on public code, then fine-tunes on yours from the
+  best pretrained weights. Both stages are scored by the loss on your
+  held-out files and keep the best weights in `best.safetensors`; resume,
+  `STOP`, `--minutes` and the temperature guard work as in `storyteller`.
+  Presets: `tiny` (2.5M), `small` (17M), `base` (34M), all with a
+  1024-token context.
+- **Completion** is greedy, one line by default, with token healing (a
+  prompt ending mid-word, `setSt|`, still gets the natural `setState`
+  token) and a confidence (mean token log-probability).
+- **`serve`** is a small HTTP/1.1 server on `std::net` (`GET /health`,
+  `POST /complete`). It listens on 127.0.0.1 only and rejects requests a
+  web page could make. It runs on the CPU by default so the GPU can sleep;
+  `--gpu` is about 10× faster. `complete FILE --line N --col C` does the
+  same from the command line.
+- **The extension** (`coder/vscode/`, plain JavaScript without npm
+  dependencies) shows grey inline suggestions after a typing pause, with a
+  status-bar toggle; see [its README](coder/vscode/README.md).
+
+The `small` model on an RTX 4060 Laptop GPU with `--bf16`: pretraining on
+46M tokens of public Dart ran 2,800 steps in 30 minutes at
+~62k tokens/s without a single cooling pause, and fine-tuning on 1.1M
+tokens of the author's code took 4 minutes, bringing the held-out loss
+from 2.23 to 1.63. On 200 held-out positions, the rest of the line is
+predicted exactly 23.5% of the time, and 53% of the time among the
+suggestions with confidence ≥ −0.5.
 
 ## Testing
 
@@ -321,7 +422,10 @@ End-to-end tests assert that real models learn. Every GPU kernel, and the loss
 and gradients of whole models (MLP, CNN with BatchNorm, LSTM, Transformer,
 encoder–decoder with embeddings and padding masks),
 are checked against the CPU; those tests pass vacuously without a GPU,
-so set `FERRON_REQUIRE_GPU=1` on machines that have one.
+so set `FERRON_REQUIRE_GPU=1` on machines that have one. Fused attention
+is checked against an element-wise f64 reference and finite differences,
+and the BF16 kernels against FP32. The VS Code extension's logic has its
+own tests: `node --test coder/vscode/`.
 
 ## Roadmap
 
@@ -337,7 +441,11 @@ so set `FERRON_REQUIRE_GPU=1` on machines that have one.
 - [x] Plotting: training history, loss/accuracy curves, confusion matrices
 - [x] safetensors reader/writer (Hugging Face weight files)
 - [x] Byte-level BPE tokenizer + pretrained GPT-2 small inference
-- [ ] Mixed precision (f16 tensors, tensor-core matmul, loss scaling)
+- [x] Fused attention, LayerNorm and bias + GELU kernels
+- [x] Mixed precision: BF16 tensor-core matmul and attention
+- [x] Code completion: a Dart GPT, local server and VS Code extension
+- [ ] BF16 tensor storage (half the activation memory)
+- [ ] `storyteller` trained to completion, with a `generate` binary
 
 ## License
 
