@@ -8,8 +8,8 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Ferron — machine intelligence, forged in Rust. Machine learning built from scratch."
-repository = "https://github.com/softpixel-in/ferron"
-homepage = "https://github.com/softpixel-in/ferron"
+repository = "https://github.com/Najeer-k11/ferron"
+homepage = "https://github.com/Najeer-k11/ferron"
 readme = "README.md"
 authors = ["The Ferron contributors"]
 
