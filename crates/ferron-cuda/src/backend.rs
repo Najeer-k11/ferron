@@ -844,22 +844,7 @@ impl Device {
         if out.len() == 0 || indices.is_empty() {
             return Ok(out);
         }
-        // Group the source rows by destination: a stable sort, so each
-        // destination sums its rows in their original order. Only touched
-        // destinations get an entry, so this costs O(k log k) for k indices
-        // however many rows the output has.
-        let mut order: Vec<usize> = (0..indices.len()).collect();
-        order.sort_by_key(|&src_row| indices[src_row]);
-        let mut dests = Vec::new();
-        let mut offsets = Vec::new();
-        for (j, &src_row) in order.iter().enumerate() {
-            let d = indices[src_row];
-            if dests.last() != Some(&d) {
-                dests.push(d);
-                offsets.push(j);
-            }
-        }
-        offsets.push(order.len());
+        let (order, dests, offsets) = group_by_destination(indices, rows);
         let touched = dests.len();
         let dests = Buffer::upload_i32(self, dests)?.ok_or(Fail::Unsupported)?;
         let offsets = Buffer::upload_i32(self, offsets)?.ok_or(Fail::Unsupported)?;
@@ -1154,4 +1139,92 @@ fn padded(values: &[usize], fill: usize) -> Result<Vec<Arg>> {
     let mut v: Vec<usize> = values.to_vec();
     v.resize(MAX_RANK, fill);
     v.into_iter().map(int).collect()
+}
+
+/// Groups source rows by destination for `index_add_rows`: the source rows
+/// in destination order (a stable order, so each destination sums its rows
+/// in their original order, like the CPU), the touched destinations, and
+/// where each one's rows start in that order (plus a final end).
+///
+/// A counting sort, linear in the indices and the output rows, when the
+/// output is not much larger than the index list (embedding and memory
+/// gradients); otherwise a comparison sort, which only pays for the
+/// destinations actually touched. Both give the same result.
+fn group_by_destination(indices: &[usize], rows: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let n = indices.len();
+    let mut dests = Vec::new();
+    let mut offsets = Vec::new();
+    if rows <= 4 * n + 4096 {
+        // start[d]: where destination d's rows begin.
+        let mut start = vec![0usize; rows + 1];
+        for &d in indices {
+            start[d + 1] += 1;
+        }
+        for d in 0..rows {
+            if start[d + 1] > 0 {
+                dests.push(d);
+                offsets.push(start[d]);
+            }
+            start[d + 1] += start[d];
+        }
+        offsets.push(n);
+        let mut order = vec![0; n];
+        for (src_row, &d) in indices.iter().enumerate() {
+            order[start[d]] = src_row;
+            start[d] += 1;
+        }
+        return (order, dests, offsets);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&src_row| indices[src_row]);
+    for (j, &src_row) in order.iter().enumerate() {
+        let d = indices[src_row];
+        if dests.last() != Some(&d) {
+            dests.push(d);
+            offsets.push(j);
+        }
+    }
+    offsets.push(n);
+    (order, dests, offsets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_by_destination;
+
+    #[test]
+    fn both_groupings_agree() {
+        let mut x: u64 = 7;
+        let mut next = |m: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as usize
+        };
+        for &(n, rows) in &[
+            (0, 5),
+            (1, 1),
+            (10, 3),
+            (1000, 64),
+            (500, 100_000),
+            (300, 4000),
+        ] {
+            let indices: Vec<usize> = (0..n).map(|_| next(rows)).collect();
+            let got = group_by_destination(&indices, rows);
+            // The comparison-sort path, as a reference.
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&r| indices[r]);
+            assert_eq!(got.0, order, "{n} indices, {rows} rows");
+            let mut dests: Vec<usize> = indices.clone();
+            dests.sort_unstable();
+            dests.dedup();
+            assert_eq!(got.1, dests);
+            assert_eq!(got.2.len(), dests.len() + 1);
+            assert_eq!(got.2.last(), Some(&n));
+            for (w, &d) in got.2.windows(2).zip(&got.1) {
+                assert!(w[0] < w[1]);
+                assert!(got.0[w[0]..w[1]].iter().all(|&r| indices[r] == d));
+            }
+        }
+    }
 }
