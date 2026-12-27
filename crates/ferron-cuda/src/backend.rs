@@ -534,6 +534,35 @@ impl Device {
                 let db = self.reduce(ReduceOp::Sum, &pb, 1, chunks, dim)?;
                 return Ok(vec![dx, dg, db]);
             }
+            DeviceOp::ProductKeyTopK {
+                s1,
+                s2,
+                rows,
+                keys,
+                k,
+            } => {
+                // The kernel's shared-memory tables (PK_MAX_* in kernels.cu);
+                // slot numbers must also be exact in f32.
+                if keys > 1024 || k > 64 || k == 0 || k > keys || keys * keys > 1 << 24 {
+                    return Err(Fail::Unsupported);
+                }
+                let (s1, s2) = (self.buffer(s1)?, self.buffer(s2)?);
+                int(rows * keys)?;
+                let out = Buffer::alloc(self, rows * k)?;
+                let blocks = u32::try_from(rows).map_err(|_| Fail::Unsupported)?;
+                let args = [
+                    int(rows)?,
+                    int(keys)?,
+                    int(k)?,
+                    s1.arg(),
+                    s2.arg(),
+                    out.arg(),
+                ];
+                if rows > 0 {
+                    self.launch("product_key_topk", (blocks, 1, 1), (256, 1, 1), &args)?;
+                }
+                out
+            }
             _ => return Err(Fail::Unsupported),
         };
         Ok(vec![out])

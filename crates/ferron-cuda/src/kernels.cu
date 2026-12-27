@@ -1861,3 +1861,82 @@ extern "C" __global__ void layer_norm_bwd_params(int rows, int dim, const float*
         PB[(long long)chunk * dim + col] = tb;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Product-key memory search (Tensor::product_key_top_k): one block per row.
+// The order is total and matches the CPU exactly: a higher score first, for
+// equal scores the lower index; NaN counts as -inf. Ranks come from
+// counting better elements, so every element knows its place without a sort.
+// ---------------------------------------------------------------------------
+
+#define PK_MAX_KEYS 1024
+#define PK_MAX_K 64
+#define PK_MAX_CANDIDATES 280  // sum over p = 1..64 of 64 / p
+
+__device__ __forceinline__ float pk_score(float v)
+{
+    return v != v ? __int_as_float(0xff800000) : v;
+}
+
+__device__ __forceinline__ bool pk_better(float a, int ia, float b, int ib)
+{
+    return a > b || (a == b && ia < ib);
+}
+
+extern "C" __global__ void product_key_topk(int rows, int keys, int k,
+                                            const float* __restrict__ S1,
+                                            const float* __restrict__ S2,
+                                            float* __restrict__ OUT)
+{
+    __shared__ float v1[PK_MAX_KEYS], v2[PK_MAX_KEYS];
+    __shared__ int best1[PK_MAX_K], best2[PK_MAX_K];
+    __shared__ float cand_score[PK_MAX_CANDIDATES];
+    __shared__ int cand_slot[PK_MAX_CANDIDATES];
+    const int row = blockIdx.x;
+    if (row >= rows) return;  // the whole block leaves together
+    const float* s1 = S1 + (long long)row * keys;
+    const float* s2 = S2 + (long long)row * keys;
+    for (int e = threadIdx.x; e < keys; e += blockDim.x) {
+        v1[e] = pk_score(s1[e]);
+        v2[e] = pk_score(s2[e]);
+    }
+    __syncthreads();
+
+    // The k best sub-keys of each half, best first.
+    for (int e = threadIdx.x; e < keys; e += blockDim.x) {
+        const float a = v1[e], b = v2[e];
+        int r1 = 0, r2 = 0;
+        for (int j = 0; j < keys; ++j) {
+            r1 += pk_better(v1[j], j, a, e);
+            r2 += pk_better(v2[j], j, b, e);
+        }
+        if (r1 < k) best1[r1] = e;
+        if (r2 < k) best2[r2] = e;
+    }
+    __syncthreads();
+
+    // Candidates (a, b) with (a+1)(b+1) <= k, rank a of the first half
+    // major: rank a contributes k / (a+1) of them.
+    int total = 0;
+    for (int p = 1; p <= k; ++p) total += k / p;
+    for (int a = threadIdx.x; a < k; a += blockDim.x) {
+        int at = 0;
+        for (int p = 1; p <= a; ++p) at += k / p;
+        const int i = best1[a];
+        const float si = v1[i];
+        for (int b = 0; b < k / (a + 1); ++b) {
+            const int j = best2[b];
+            cand_score[at + b] = pk_score(si + v2[j]);
+            cand_slot[at + b] = i * keys + j;
+        }
+    }
+    __syncthreads();
+
+    for (int c = threadIdx.x; c < total; c += blockDim.x) {
+        const float s = cand_score[c];
+        const int slot = cand_slot[c];
+        int r = 0;
+        for (int j = 0; j < total; ++j) r += pk_better(cand_score[j], cand_slot[j], s, slot);
+        if (r < k) OUT[(long long)row * k + r] = (float)slot;
+    }
+}

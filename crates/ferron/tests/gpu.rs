@@ -1066,3 +1066,72 @@ fn packed_attention_matches_the_cpu_in_fp32_and_bf16() {
         }
     }
 }
+
+#[test]
+fn product_key_search_matches_the_cpu_exactly() {
+    let Some(dev) = gpu() else { return };
+    let cases = [
+        (1, 1, 1),
+        (3, 5, 5),
+        (37, 7, 3),
+        (10, 300, 17),
+        (2048, 256, 32),
+        (50, 1024, 64),
+    ];
+    for (i, &(rows, keys, k)) in cases.iter().enumerate() {
+        let seed = 9500 + 10 * i as u64;
+        let mut s1 = randn(&[rows, keys], seed);
+        let s2 = randn(&[rows, keys], seed + 1);
+        // Some NaNs, which rank last.
+        s1.data_mut()[0] = f32::NAN;
+        let want = s1.product_key_top_k(&s2, k);
+        let got = s1.to_device(dev).product_key_top_k(&s2.to_device(dev), k);
+        assert_eq!(got, want, "{rows}×{keys}, k {k}");
+    }
+    // Small integers: many equal sums, decided by the slot number.
+    let mut rng = Rng::new(9600);
+    let ints = |rng: &mut Rng| {
+        let t = Tensor::randn(&[64, 32], 0.0, 2.0, rng);
+        Tensor::new(t.data().iter().map(|v| v.round()).collect(), &[64, 32])
+    };
+    let (s1, s2) = (ints(&mut rng), ints(&mut rng));
+    let want = s1.product_key_top_k(&s2, 16);
+    assert_eq!(
+        s1.to_device(dev).product_key_top_k(&s2.to_device(dev), 16),
+        want
+    );
+    // Beyond the kernel's tables (keys > 1024) the CPU takes over.
+    let (s1, s2) = (randn(&[2, 1100], 9700), randn(&[2, 1100], 9701));
+    let want = s1.product_key_top_k(&s2, 8);
+    assert_eq!(
+        s1.to_device(dev).product_key_top_k(&s2.to_device(dev), 8),
+        want
+    );
+}
+
+#[test]
+fn product_key_memory_trains_the_same_on_the_gpu() {
+    let Some(dev) = gpu() else { return };
+    use ferron::nn::ProductKeyMemory;
+    let make = || ProductKeyMemory::new(48, 16, 32, 8, 4, &mut Rng::new(9800));
+    let x = randn(&[2, 50, 48], 9801);
+    let w = randn(&[2, 50, 48], 9802);
+    let run = |m: &ProductKeyMemory, x: &Tensor, w: &Tensor| {
+        let y = m.forward(&Var::constant(x.clone()));
+        y.mul(&Var::constant(w.clone())).sum().backward();
+        (y.value().to_host(), m.slot_hits())
+    };
+    let cpu = make();
+    let (want, want_hits) = run(&cpu, &x, &w);
+    let gpu_m = make();
+    gpu_m.to_device(dev);
+    let (got, got_hits) = run(&gpu_m, &x.to_device(dev), &w.to_device(dev));
+    // Same slots read (the scores agree far beyond any near-tie here)...
+    assert_eq!(got_hits, want_hits);
+    // ...hence the same output and gradients.
+    assert_close(&got, &want, 1e-4, "memory output");
+    for (a, b) in gpu_m.parameters().iter().zip(cpu.parameters()) {
+        let (ga, gb) = (a.grad().unwrap().to_host(), b.grad().unwrap());
+        assert_close(&ga, &gb, 1e-3, "memory gradient");
+    }
+}

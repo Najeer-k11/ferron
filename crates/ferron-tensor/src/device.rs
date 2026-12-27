@@ -339,6 +339,17 @@ pub enum DeviceOp<'a> {
         rows: usize,
         dim: usize,
     },
+    /// Product-key search (see [`Tensor::product_key_top_k`]): `s1` and
+    /// `s2` hold `rows` rows of `keys` scores. Outputs, row by row, the `k`
+    /// best slots `i·keys + j` as `f32` (`rows·k`), best first, in the
+    /// exact order `product_key_top_k` defines.
+    ProductKeyTopK {
+        s1: &'a DeviceBuffer,
+        s2: &'a DeviceBuffer,
+        rows: usize,
+        keys: usize,
+        k: usize,
+    },
     /// One optimizer update; outputs the new parameter followed by the new
     /// state buffers (`rule.state_len()` of them).
     Step {

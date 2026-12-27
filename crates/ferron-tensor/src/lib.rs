@@ -33,6 +33,7 @@ mod shape;
 mod step;
 mod storage;
 mod tensor;
+mod topk;
 
 pub use accel::{MatmulAccelerator, set_matmul_accelerator};
 pub use conv::{Window2d, conv_output_size};

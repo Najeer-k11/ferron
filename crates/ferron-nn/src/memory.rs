@@ -178,70 +178,38 @@ impl ProductKeyMemory {
     /// flattened key tables.
     fn select(&self, q: &Tensor, n: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let (heads, keys, h, k) = (self.heads(), self.keys(), self.key_dim(), self.top_k);
-        // Scores for every sub-key, head by head; on a GPU these are
-        // computed there and downloaded, as the search runs on the CPU.
+        // Every head's sub-key scores, stacked head by head into
+        // [heads·n, keys], searched in one operation — on a GPU next to the
+        // scores, so only the chosen slots come back.
         let (k1, k2) = (self.keys1.value(), self.keys2.value());
-        let scores: Vec<(Tensor, Tensor)> = (0..heads)
-            .map(|hd| {
-                let half = |keys_t: &Tensor, offset: usize| {
+        let scores = |keys_t: &Tensor, offset: usize| {
+            let per_head: Vec<Tensor> = (0..heads)
+                .map(|hd| {
                     q.narrow(-1, hd * 2 * h + offset, h)
                         .matmul_nt(&keys_t.narrow(0, hd, 1).reshape(&[keys, h]))
-                };
-                (half(&k1, 0), half(&k2, h))
-            })
-            .collect();
-        let scores: Vec<(&[f32], &[f32])> =
-            scores.iter().map(|(a, b)| (a.data(), b.data())).collect();
+                })
+                .collect();
+            let refs: Vec<&Tensor> = per_head.iter().collect();
+            Tensor::concat(&refs, 0)
+        };
+        let found = scores(&k1, 0).product_key_top_k(&scores(&k2, h), k);
         let total = n * heads * k;
         let mut slots = Vec::with_capacity(total);
         let mut sub1 = Vec::with_capacity(total);
         let mut sub2 = Vec::with_capacity(total);
-        let mut candidates = Vec::with_capacity(k * k);
         let mut hits = self.hits.borrow_mut();
         for r in 0..n {
-            for (hd, (s1, s2)) in scores.iter().enumerate() {
-                let (row1, row2) = (&s1[r * keys..][..keys], &s2[r * keys..][..keys]);
-                let best1 = top_k_indices(row1, k);
-                let best2 = top_k_indices(row2, k);
-                candidates.clear();
-                for &i in &best1 {
-                    for &j in &best2 {
-                        candidates.push((row1[i] + row2[j], i, j));
-                    }
-                }
-                for &(_, i, j) in top_k_by(&mut candidates, k, |c| c.0) {
-                    let slot = i * keys + j;
+            for hd in 0..heads {
+                for &slot in &found[(hd * n + r) * k..][..k] {
                     hits[slot] = hits[slot].saturating_add(1);
                     slots.push(slot);
-                    sub1.push(hd * keys + i);
-                    sub2.push(hd * keys + j);
+                    sub1.push(hd * keys + slot / keys);
+                    sub2.push(hd * keys + slot % keys);
                 }
             }
         }
         (slots, sub1, sub2)
     }
-}
-
-/// Indices of the `k` largest values (in no particular order); NaN counts
-/// as smallest.
-fn top_k_indices(values: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..values.len()).collect();
-    top_k_by(&mut idx, k, |&i| values[i]).to_vec()
-}
-
-/// Reorders `items` so its first `k` hold the `k` largest by `score`, and
-/// returns them. Ties are broken arbitrarily, but the same input always
-/// gives the same result.
-fn top_k_by<T>(items: &mut [T], k: usize, score: impl Fn(&T) -> f32) -> &[T] {
-    let k = k.min(items.len());
-    if k > 0 && k < items.len() {
-        let key = |x: &T| {
-            let s = score(x);
-            if s.is_nan() { f32::NEG_INFINITY } else { s }
-        };
-        items.select_nth_unstable_by(k - 1, |a, b| key(b).total_cmp(&key(a)));
-    }
-    &items[..k]
 }
 
 impl Module for ProductKeyMemory {

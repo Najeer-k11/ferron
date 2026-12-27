@@ -52,6 +52,7 @@ pub(crate) const SIGNATURES: &[(&str, &[ArgKind])] = &[
         &[I32, I32, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr],
     ),
     ("bias_gelu", &[I32, I32, Ptr, Ptr, Ptr, Ptr]),
+    ("product_key_topk", &[I32, I32, I32, Ptr, Ptr, Ptr]),
     ("attn_fwd_tc", ATTN_FWD),
     ("attn_bwd_kv_tc", ATTN_BWD_KV),
     ("attn_bwd_q_tc", ATTN_BWD_Q),
