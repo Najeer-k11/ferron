@@ -11,7 +11,9 @@
 //!    text corpora with one file per example.
 //! 2. `prepare` learns a BPE vocabulary on code and encodes the corpora.
 //! 3. `train` pretrains on the public code, then fine-tunes on yours.
-//! 4. `complete` completes a prefix from the command line; `serve` answers
+//! 4. `quantize` writes half-size BF16 weights, and measures what integer
+//!    weights would cost in quality.
+//! 5. `complete` completes a prefix from the command line; `serve` answers
 //!    an editor extension on `127.0.0.1`.
 //!
 //! Every training example is a file laid out by [`format_file`]: a
@@ -25,6 +27,8 @@ use std::path::{Path, PathBuf};
 
 use ferron_autograd::no_grad;
 use ferron_models::{Gpt2, Gpt2Config};
+use ferron_nn::loss;
+use ferron_tensor::Tensor;
 use ferron_text::BpeTokenizer;
 use storyteller::EOT;
 
@@ -328,6 +332,29 @@ fn cut_lines(text: &str, lines: usize) -> String {
         }
     }
     text.trim_end_matches([' ', '\t']).to_string()
+}
+
+/// Mean cross-entropy over `(inputs, targets)` batches of `batch` rows of
+/// `seq` tokens, without gradients.
+pub fn held_out_loss(
+    model: &Gpt2,
+    batches: &[(Vec<usize>, Vec<usize>)],
+    batch: usize,
+    seq: usize,
+) -> f32 {
+    no_grad(|| {
+        let v = model.config().vocab_size;
+        let mut total = None::<Tensor>;
+        for (x, y) in batches {
+            let logits = model.logits(x, batch).reshape(&[batch * seq, v]);
+            let l = loss::cross_entropy(&logits, y).value().clone();
+            total = Some(match total {
+                Some(t) => t.add(&l),
+                None => l,
+            });
+        }
+        total.map_or(f32::NAN, |t| t.item()) / batches.len() as f32
+    })
 }
 
 // ---------------------------------------------------------------------------

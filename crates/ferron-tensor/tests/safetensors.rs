@@ -111,6 +111,51 @@ fn save_and_load_files() {
 }
 
 #[test]
+fn bf16_rounds_to_the_nearest_value_ties_to_even() {
+    use ferron_tensor::safetensors::{bf16_to_f32, f32_to_bf16};
+    // Every bfloat16 survives a round trip; NaNs stay NaN.
+    for b in 0..=u16::MAX {
+        let v = bf16_to_f32(b);
+        if v.is_nan() {
+            assert!(bf16_to_f32(f32_to_bf16(v)).is_nan());
+        } else {
+            assert_eq!(f32_to_bf16(v), b);
+        }
+    }
+    // Around 1.0 the spacing is 2^-7, so 2^-8 is halfway.
+    let half = 2f32.powi(-8);
+    let round = |v: f32| bf16_to_f32(f32_to_bf16(v));
+    assert_eq!(round(1.0 + half), 1.0); // tie, down to even
+    assert_eq!(round(1.0 + 3.0 * half), 1.0 + 4.0 * half); // tie, up to even
+    assert_eq!(round((1.0 + half).next_up()), 1.0 + 2.0 * half);
+    assert_eq!(round(-(1.0 + half).next_up()), -(1.0 + 2.0 * half));
+    assert_eq!(round((1.0 + 3.0 * half).next_down()), 1.0 + 2.0 * half);
+    assert_eq!(round(f32::MAX), f32::INFINITY);
+    // A NaN whose payload sits only in the dropped bits.
+    assert!(round(f32::from_bits(0x7f80_0001)).is_nan());
+}
+
+#[test]
+fn bf16_files_are_half_the_size_and_read_back_rounded() {
+    let t = Tensor::randn(&[64, 32], 0.0, 1.0, &mut Rng::new(5));
+    let odd = Tensor::vector(&[1.0, -2.5, 0.0]); // exact in BF16
+    let entries = [("odd", &odd), ("w", &t)];
+    let bytes = safetensors::encode_as(&entries, Dtype::BF16, &[]).unwrap();
+    let file = SafeTensors::from_bytes(bytes).unwrap();
+    assert!(file.infos().iter().all(|i| i.dtype == Dtype::BF16));
+    assert_eq!(file.raw("w").unwrap().len(), 2 * t.numel());
+    assert_eq!(file.tensor("odd").unwrap(), odd);
+    let back = file.tensor("w").unwrap();
+    assert_eq!(back.shape(), t.shape());
+    for (a, b) in back.data().iter().zip(t.data()) {
+        assert!((a - b).abs() <= b.abs() * 2f32.powi(-8), "{b} became {a}");
+    }
+
+    let err = safetensors::encode_as(&entries, Dtype::I8, &[]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn empty_file_is_valid() {
     let file = SafeTensors::from_bytes(encode(&[], &[]).unwrap()).unwrap();
     assert!(file.is_empty() && file.metadata().is_empty());

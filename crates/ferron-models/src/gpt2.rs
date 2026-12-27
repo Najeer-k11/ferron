@@ -27,7 +27,8 @@ use std::io;
 
 use ferron_autograd::{Var, no_grad};
 use ferron_nn::{LayerNorm, Linear, Module, attention, flat_matmul, packed_attention};
-use ferron_tensor::safetensors::SafeTensors;
+use ferron_tensor::quant::fake_quantize;
+use ferron_tensor::safetensors::{Dtype, SafeTensors};
 use ferron_tensor::{Rng, Tensor};
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -278,6 +279,17 @@ impl Gpt2 {
     /// loadable by [`from_safetensors`](Self::from_safetensors) (and by
     /// `transformers`, given a matching `config.json`).
     pub fn save_safetensors(&self, path: impl AsRef<std::path::Path>) -> io::Result<()> {
+        self.save_safetensors_as(path, Dtype::F32)
+    }
+
+    /// Like [`save_safetensors`](Self::save_safetensors) with every
+    /// parameter stored as `dtype`: `F32`, or `BF16` for a file half the
+    /// size. Loading expands `BF16` back to `f32`.
+    pub fn save_safetensors_as(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        dtype: Dtype,
+    ) -> io::Result<()> {
         let named = self.named_parameters();
         let values: Vec<Tensor> = named.iter().map(|(_, v)| v.value().clone()).collect();
         let entries: Vec<(&str, &Tensor)> = named
@@ -285,7 +297,34 @@ impl Gpt2 {
             .zip(&values)
             .map(|((n, _), t)| (n.as_str(), t))
             .collect();
-        ferron_tensor::safetensors::save(path, &entries, &[("format", "pt")])
+        ferron_tensor::safetensors::save_as(path, &entries, dtype, &[("format", "pt")])
+    }
+
+    /// Rounds every weight matrix and embedding to `bits`-bit integers and
+    /// back (see [`fake_quantize`]), to measure what storing them that way
+    /// would cost in quality. Each output channel gets its own scale: a
+    /// column of a linear layer's `[in, out]` weight, a row of an embedding
+    /// (for the tied output layer, one row per vocabulary entry). Biases and
+    /// layer norms, under 1% of the parameters, are left alone.
+    ///
+    /// The model still computes in `f32`, so this changes neither its
+    /// memory use nor its speed. Returns the bytes the parameters would
+    /// take if really stored that way, scales included.
+    pub fn fake_quantize(&self, bits: u32) -> usize {
+        let mut bytes = 0;
+        for (name, p) in self.named_parameters() {
+            let shape = p.shape();
+            let numel: usize = shape.iter().product();
+            if shape.len() < 2 {
+                bytes += numel * 4;
+                continue;
+            }
+            let axis = usize::from(!matches!(name.as_str(), "wte.weight" | "wpe.weight"));
+            let rounded = fake_quantize(&p.value(), axis, bits);
+            p.set_value(rounded);
+            bytes += (numel * bits as usize).div_ceil(8) + shape[axis] * 4;
+        }
+        bytes
     }
 
     /// Final hidden states `[batch, T, n_embd]` (after `ln_f`) for `ids`,

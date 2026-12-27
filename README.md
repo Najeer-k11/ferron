@@ -68,8 +68,9 @@ ferron              facade: re-exports, prelude, examples
 ├── ferron-autograd reverse-mode autodiff, no_grad, custom ops, gradcheck
 └── ferron-tensor   n-d f32 tensors: broadcasting, reductions, batched matmul,
                     im2col convolution, linalg (solve, Cholesky, eigh),
-                    binary tensor files, safetensors read/write (F16, BF16,
-                    F8, ints, ... → f32), JSON parser, PRNG, threading,
+                    binary tensor files, safetensors read (F16, BF16, F8,
+                    ints, ... → f32) and write (F32, BF16), simulated
+                    integer quantization, JSON parser, PRNG, threading,
                     device placement
 ```
 
@@ -396,6 +397,13 @@ coder/vscode/build_vsix.sh --install           # the Ferron Coder extension
 - **The extension** (`coder/vscode/`, plain JavaScript without npm
   dependencies) shows grey inline suggestions after a typing pause, with a
   status-bar toggle; see [its README](coder/vscode/README.md).
+- **`quantize`** makes smaller weights. `--save-bf16 OUT.safetensors`
+  writes them in half the space (69 → 35 MB for `small`; `serve --weights`
+  loads the file, expanded to FP32 in memory). `--compare` measures BF16
+  and simulated INT8 weights (`--bits 8,4` for more) against the originals
+  on your held-out files: loss, and exact rest-of-line predictions at the
+  same cursor positions. There are no integer kernels yet, so INT8 is a
+  quality measurement only.
 
 The `small` model on an RTX 4060 Laptop GPU with `--bf16`: pretraining on
 46M tokens of public Dart ran 2,800 steps in 30 minutes at

@@ -30,8 +30,10 @@
 use std::io::Write as _;
 use std::time::Instant;
 
-use coder::{CompleteOptions, Completer, DEFAULT_DATA_DIR, DataPaths, PRESETS, preset};
-use ferron_autograd::{Var, no_grad};
+use coder::{
+    CompleteOptions, Completer, DEFAULT_DATA_DIR, DataPaths, PRESETS, held_out_loss, preset,
+};
+use ferron_autograd::Var;
 use ferron_cuda::Device;
 use ferron_models::Gpt2;
 use ferron_nn::{Module, loss};
@@ -391,11 +393,11 @@ fn main() {
 
         if done.is_multiple_of(eval_every) || done == settings.steps {
             let t = Instant::now();
-            let val = evaluate(&model, &val_batches, settings.batch, settings.seq);
+            let val = held_out_loss(&model, &val_batches, settings.batch, settings.seq);
             let mine = if finetune {
                 val
             } else {
-                evaluate(&model, &mine_batches, settings.batch, settings.seq)
+                held_out_loss(&model, &mine_batches, settings.batch, settings.seq)
             };
             history.log("validation loss", done, val);
             if !finetune {
@@ -468,23 +470,6 @@ fn main() {
         best_path.display(),
         hms(thermal.paused.as_secs_f64())
     );
-}
-
-/// Mean cross-entropy over fixed validation batches, without gradients.
-fn evaluate(model: &Gpt2, batches: &[(Vec<usize>, Vec<usize>)], batch: usize, seq: usize) -> f32 {
-    no_grad(|| {
-        let v = model.config().vocab_size;
-        let mut total = None::<Tensor>;
-        for (x, y) in batches {
-            let logits = model.logits(x, batch).reshape(&[batch * seq, v]);
-            let l = loss::cross_entropy(&logits, y).value().clone();
-            total = Some(match total {
-                Some(t) => t.add(&l),
-                None => l,
-            });
-        }
-        total.map_or(f32::NAN, |t| t.item()) / batches.len() as f32
-    })
 }
 
 /// A fixed Flutter snippet and the model's (greedy) continuation of it.

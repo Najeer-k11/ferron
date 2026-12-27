@@ -26,6 +26,7 @@ pub mod linalg;
 mod norm;
 mod ops;
 mod parallel;
+pub mod quant;
 mod rng;
 pub mod safetensors;
 mod shape;

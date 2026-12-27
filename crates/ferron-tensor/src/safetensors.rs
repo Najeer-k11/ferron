@@ -13,8 +13,8 @@
 //! Every element type in the format can be read; values are converted to
 //! `f32`, Ferron's only tensor type. Conversion is exact for `F16`, `BF16`,
 //! the `F8` types, `BOOL` and integers up to 2^24 in magnitude; `F64` and
-//! larger integers are rounded to the nearest `f32`. Writing always uses
-//! `F32`.
+//! larger integers are rounded to the nearest `f32`. Writing uses `F32`, or
+//! `BF16` ([`encode_as`], [`save_as`]) for files half the size.
 //!
 //! The reader validates the whole file up front, following the reference
 //! implementation: offsets must be in bounds, match each tensor's shape and
@@ -159,6 +159,19 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// Converts bfloat16 bits to `f32` (exact).
 pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits(u32::from(b) << 16)
+}
+
+/// Rounds an `f32` to the nearest bfloat16, ties to even. Values beyond the
+/// largest finite bfloat16 (3.39 × 10³⁸) become infinite; NaN stays NaN.
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() {
+        // Keep the top payload bits, and one set so it cannot turn into ∞.
+        return (bits >> 16) as u16 | 0x0040;
+    }
+    // Adding just under half a unit, plus one if the kept part is odd,
+    // carries exactly when rounding to nearest-even goes up.
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 
 /// Converts an `F8_E4M3` (E4M3FN) byte to `f32` (exact). `S.1111.111` is NaN;
@@ -443,6 +456,23 @@ fn parse_info(name: &str, value: &Json) -> io::Result<TensorInfo> {
 /// Serializes named tensors (stored as `F32`, in the given order) plus
 /// optional string metadata. Fails on duplicate or reserved names.
 pub fn encode(tensors: &[(&str, &Tensor)], metadata: &[(&str, &str)]) -> io::Result<Vec<u8>> {
+    encode_as(tensors, Dtype::F32, metadata)
+}
+
+/// Like [`encode`], storing every tensor as `dtype`: `F32` (exact) or
+/// `BF16` (half the size, rounded to 8 significant bits). Other types are
+/// an error.
+pub fn encode_as(
+    tensors: &[(&str, &Tensor)],
+    dtype: Dtype,
+    metadata: &[(&str, &str)],
+) -> io::Result<Vec<u8>> {
+    if !matches!(dtype, Dtype::F32 | Dtype::BF16) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("writing {dtype} tensors is not supported (use F32 or BF16)"),
+        ));
+    }
     let mut header = String::from("{");
     let mut first = true;
     let mut sep = |out: &mut String| {
@@ -475,12 +505,12 @@ pub fn encode(tensors: &[(&str, &Tensor)], metadata: &[(&str, &str)]) -> io::Res
         if tensors[..i].iter().any(|(prev, _)| prev == name) {
             return Err(invalid(format!("duplicate tensor name {name:?}")));
         }
-        let size = t.numel() * 4;
+        let size = t.numel() * dtype.size();
         sep(&mut header);
         json::write_string(&mut header, name);
         let shape: Vec<String> = t.shape().iter().map(|d| d.to_string()).collect();
         header.push_str(&format!(
-            ":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+            ":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
             shape.join(","),
             offset + size
         ));
@@ -496,8 +526,10 @@ pub fn encode(tensors: &[(&str, &Tensor)], metadata: &[(&str, &str)]) -> io::Res
     out.extend((header.len() as u64).to_le_bytes());
     out.extend(header.as_bytes());
     for (_, t) in tensors {
-        for &v in t.data() {
-            out.extend(v.to_le_bytes());
+        if dtype == Dtype::BF16 {
+            out.extend(t.data().iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()));
+        } else {
+            out.extend(t.data().iter().flat_map(|v| v.to_le_bytes()));
         }
     }
     Ok(out)
@@ -509,7 +541,17 @@ pub fn save(
     tensors: &[(&str, &Tensor)],
     metadata: &[(&str, &str)],
 ) -> io::Result<()> {
-    std::fs::write(path, encode(tensors, metadata)?)
+    save_as(path, tensors, Dtype::F32, metadata)
+}
+
+/// Writes named tensors to a safetensors file as `dtype` (see [`encode_as`]).
+pub fn save_as(
+    path: impl AsRef<Path>,
+    tensors: &[(&str, &Tensor)],
+    dtype: Dtype,
+    metadata: &[(&str, &str)],
+) -> io::Result<()> {
+    std::fs::write(path, encode_as(tensors, dtype, metadata)?)
 }
 
 /// Reads every tensor from a safetensors file, in data order.

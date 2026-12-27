@@ -3,7 +3,7 @@
 use ferron_autograd::no_grad;
 use ferron_models::{Gpt2, Gpt2Config, Sampling};
 use ferron_nn::Module;
-use ferron_tensor::safetensors::SafeTensors;
+use ferron_tensor::safetensors::{Dtype, SafeTensors, bf16_to_f32, f32_to_bf16};
 use ferron_tensor::{Rng, Tensor};
 
 fn tiny() -> Gpt2 {
@@ -91,6 +91,71 @@ fn save_and_reload_through_safetensors() {
         *reloaded.logits(&ids, 1).value(),
         *model.logits(&ids, 1).value()
     );
+}
+
+#[test]
+fn bf16_checkpoints_load_with_only_rounding_error() {
+    let model = tiny();
+    let path = std::env::temp_dir().join(format!("ferron_bf16_{}.safetensors", std::process::id()));
+    model.save_safetensors_as(&path, Dtype::BF16).unwrap();
+    let file = SafeTensors::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(file.infos().iter().all(|i| i.dtype == Dtype::BF16));
+    let reloaded = Gpt2::from_safetensors(&file).unwrap();
+    // The rounding is the only difference: each parameter is the nearest
+    // BF16 value, within a relative 2^-8.
+    for ((name, r), (_, p)) in reloaded
+        .named_parameters()
+        .iter()
+        .zip(model.named_parameters())
+    {
+        for (&r, &p) in r.value().data().iter().zip(p.value().data()) {
+            assert_eq!(r, bf16_to_f32(f32_to_bf16(p)), "{name}");
+            assert!((r - p).abs() <= p.abs() * 2f32.powi(-8), "{name}");
+        }
+    }
+    let ids = [4, 8, 15, 16, 23, 42];
+    let (a, b) = (reloaded.logits(&ids, 1), model.logits(&ids, 1));
+    let (a, b) = (a.value(), b.value());
+    let rms = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+    let diff = rms(&mut a.data().iter().zip(b.data()).map(|(x, y)| x - y));
+    let relative = diff / rms(&mut b.data().iter().copied());
+    println!("relative logit error {relative}");
+    assert!(relative > 0.0 && relative < 0.02, "{relative}");
+}
+
+#[test]
+fn fake_quantization_rounds_matrices_per_output_channel() {
+    let (model, original) = (tiny(), tiny());
+    let bytes = model.fake_quantize(8);
+    let mut expected_bytes = 0;
+    for ((name, q), (_, p)) in model
+        .named_parameters()
+        .iter()
+        .zip(original.named_parameters())
+    {
+        let (q, p) = (q.value(), p.value());
+        if p.shape().len() < 2 {
+            assert_eq!(*q, *p, "{name}");
+            expected_bytes += 4 * p.numel();
+            continue;
+        }
+        assert_ne!(*q, *p, "{name}");
+        let (rows, cols) = (p.shape()[0], p.shape()[1]);
+        let by_row = name.starts_with("wte") || name.starts_with("wpe");
+        let channels = if by_row { rows } else { cols };
+        expected_bytes += p.numel() + 4 * channels;
+        for ch in 0..channels {
+            let index = |i: usize| if by_row { ch * cols + i } else { i * cols + ch };
+            let n = p.numel() / channels;
+            let max = (0..n).fold(0.0f32, |m, i| m.max(p.data()[index(i)].abs()));
+            for i in (0..n).map(index) {
+                let err = (q.data()[i] - p.data()[i]).abs();
+                assert!(err <= max / 127.0 * 0.5001, "{name}[{i}]: off by {err}");
+            }
+        }
+    }
+    assert_eq!(bytes, expected_bytes);
 }
 
 #[test]
