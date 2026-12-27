@@ -8,4 +8,4 @@
 
 pub mod gpt2;
 
-pub use gpt2::{Gpt2, Gpt2Config, KvCache, Sampling};
+pub use gpt2::{Gpt2, Gpt2Config, KvCache, MemoryConfig, Sampling};

@@ -291,6 +291,7 @@ pub fn preset(name: &str, vocab_size: usize) -> Option<Gpt2Config> {
         n_embd,
         n_layer,
         n_head: n_embd / 64,
+        memory: None,
     })
 }
 
@@ -439,15 +440,19 @@ impl RunDir {
             ferron_tensor::safetensors::save(p, &entries, &meta_refs)
         })?;
 
-        let params = model.named_parameters();
+        let params = model.named_state();
         let values: Vec<Tensor> = params.iter().map(|(_, v)| v.value().to_host()).collect();
         let entries: Vec<(&str, &Tensor)> = params
             .iter()
             .map(|(n, _)| n.as_str())
             .zip(&values)
             .collect();
+        let mut model_meta = model.checkpoint_metadata();
+        model_meta.push(("step", step));
+        let model_meta: Vec<(&str, &str)> =
+            model_meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
         write_atomic(&self.model_path(), |p| {
-            ferron_tensor::safetensors::save(p, &entries, &[("format", "pt"), ("step", &step)])
+            ferron_tensor::safetensors::save(p, &entries, &model_meta)
         })
     }
 

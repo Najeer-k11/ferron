@@ -1,18 +1,33 @@
 //! GPT-2 architecture tests on a tiny random model (always run).
 
 use ferron_autograd::no_grad;
-use ferron_models::{Gpt2, Gpt2Config, Sampling};
+use ferron_models::{Gpt2, Gpt2Config, MemoryConfig, Sampling};
 use ferron_nn::Module;
 use ferron_tensor::safetensors::{Dtype, SafeTensors, bf16_to_f32, f32_to_bf16};
 use ferron_tensor::{Rng, Tensor};
 
 fn tiny() -> Gpt2 {
+    tiny_with(None)
+}
+
+/// `tiny` with a 64-slot memory in place of the second block's MLP.
+fn tiny_memory() -> Gpt2 {
+    tiny_with(Some(MemoryConfig {
+        layer: 1,
+        keys: 8,
+        key_dim: 16,
+        top_k: 4,
+    }))
+}
+
+fn tiny_with(memory: Option<MemoryConfig>) -> Gpt2 {
     let config = Gpt2Config {
         vocab_size: 97,
         n_positions: 16,
         n_embd: 128,
         n_layer: 2,
         n_head: 2,
+        memory,
     };
     // Large-ish weights so the layers actually mix information.
     let model = Gpt2::new(config, &mut Rng::new(1));
@@ -66,6 +81,97 @@ fn batch_rows_are_independent() {
     let first = model.logits(&[1, 2, 3], 1).value().clone();
     let second = model.logits(&[40, 50, 60], 1).value().clone();
     assert_close(&both, &Tensor::concat(&[&first, &second], 0), 1e-5);
+}
+
+#[test]
+fn memory_replaces_one_mlp() {
+    let model = tiny_memory();
+    let names: Vec<String> = model
+        .named_parameters()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert!(names.iter().any(|n| n == "h.0.mlp.c_fc.weight"));
+    assert!(!names.iter().any(|n| n.starts_with("h.1.mlp")));
+    for n in [
+        "query.weight",
+        "bn_q.weight",
+        "bn_q.bias",
+        "keys1",
+        "keys2",
+        "values",
+    ] {
+        assert!(names.contains(&format!("h.1.mem.{n}")), "{n}");
+    }
+    let buffers: Vec<String> = model.named_buffers().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        buffers,
+        ["h.1.mem.bn_q.running_mean", "h.1.mem.bn_q.running_var"]
+    );
+    assert!(tiny().named_buffers().is_empty());
+    let d = 128;
+    let mlp = (d * 4 * d + 4 * d) + (4 * d * d + d);
+    let memory = d * 32 + 2 * 32 + 2 * 8 * 16 + 64 * d;
+    assert_eq!(
+        model.num_parameters(),
+        tiny().num_parameters() - mlp + memory
+    );
+
+    let m = model.memory().expect("has a memory");
+    assert_eq!((m.slots(), m.top_k()), (64, 4));
+    assert!(tiny().memory().is_none());
+    m.reset_slot_hits();
+    let logits = model.logits(&[1, 2, 3, 4, 5, 6], 2);
+    assert_eq!(logits.shape(), [2, 3, 97]);
+    assert_eq!(m.slot_hits().iter().sum::<u32>(), 6 * 4);
+}
+
+#[test]
+fn memory_models_save_reload_and_cache() {
+    let model = tiny_memory();
+    // A few training-mode passes move the running statistics away from
+    // their initial values, so saving them is actually tested.
+    model.train();
+    for i in 0..3 {
+        no_grad(|| model.logits(&[i, 9, 2, 7, 1, 30, 5, 8], 2));
+    }
+    model.eval();
+    let stats = model.memory().unwrap().query_norm.running_mean();
+    assert!(stats.data().iter().any(|&v| v != 0.0));
+    let path = std::env::temp_dir().join(format!("ferron_pkm_{}.safetensors", std::process::id()));
+    model.save_safetensors(&path).unwrap();
+    let file = SafeTensors::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // top_k (4, not the default) comes back from the metadata.
+    assert_eq!(Gpt2Config::from_safetensors(&file).unwrap(), model.config());
+    let reloaded = Gpt2::from_safetensors(&file).unwrap();
+    for ((n1, a), (n2, b)) in reloaded.named_state().iter().zip(model.named_state()) {
+        assert_eq!(n1, &n2);
+        assert_eq!(*a.value(), *b.value(), "{n1}");
+    }
+    let ids = [4, 8, 15, 16, 23, 42];
+    assert_eq!(
+        *reloaded.logits(&ids, 1).value(),
+        *model.logits(&ids, 1).value()
+    );
+
+    // Incremental decoding gives the same hidden states (in evaluation
+    // mode: a single token has no batch statistics).
+    let full = no_grad(|| model.hidden_states(&ids, 1).value().clone());
+    let mut cache = model.new_cache();
+    let a = no_grad(|| {
+        model
+            .hidden_states_cached(&ids[..4], 1, &mut cache)
+            .value()
+            .clone()
+    });
+    let b = no_grad(|| {
+        model
+            .hidden_states_cached(&ids[4..], 1, &mut cache)
+            .value()
+            .clone()
+    });
+    assert_close(&Tensor::concat(&[&a, &b], 1), &full, 1e-5);
 }
 
 #[test]
@@ -126,7 +232,12 @@ fn bf16_checkpoints_load_with_only_rounding_error() {
 
 #[test]
 fn fake_quantization_rounds_matrices_per_output_channel() {
-    let (model, original) = (tiny(), tiny());
+    check_fake_quantization(tiny);
+    check_fake_quantization(tiny_memory);
+}
+
+fn check_fake_quantization(make: fn() -> Gpt2) {
+    let (model, original) = (make(), make());
     let bytes = model.fake_quantize(8);
     let mut expected_bytes = 0;
     for ((name, q), (_, p)) in model
@@ -142,7 +253,11 @@ fn fake_quantization_rounds_matrices_per_output_channel() {
         }
         assert_ne!(*q, *p, "{name}");
         let (rows, cols) = (p.shape()[0], p.shape()[1]);
-        let by_row = name.starts_with("wte") || name.starts_with("wpe");
+        // Lookup tables: one channel per entry.
+        let by_row = name.starts_with("wte")
+            || name.starts_with("wpe")
+            || name.contains(".mem.keys")
+            || name.ends_with(".mem.values");
         let channels = if by_row { rows } else { cols };
         expected_bytes += p.numel() + 4 * channels;
         for ch in 0..channels {
@@ -199,8 +314,13 @@ fn rejects_mismatched_checkpoints() {
 
 #[test]
 fn gradients_flow_and_training_reduces_loss() {
+    check_training(tiny());
+    check_training(tiny_memory());
+}
+
+fn check_training(model: Gpt2) {
     use ferron_nn::loss;
-    let model = tiny();
+    model.train();
     let ids = [3, 1, 4, 1, 5, 9, 2, 6];
     let step = |lr: f32| {
         model.zero_grad();

@@ -9,6 +9,7 @@ mod conv;
 pub mod init;
 mod linear;
 pub mod loss;
+mod memory;
 pub mod metrics;
 mod module;
 mod recurrent;
@@ -23,6 +24,7 @@ pub use attention::{
 };
 pub use conv::{AvgPool2d, Conv2d, Flatten, MaxPool2d};
 pub use linear::{Linear, flat_matmul};
+pub use memory::ProductKeyMemory;
 pub use module::Module;
 pub use recurrent::{Embedding, Lstm, Rnn};
 pub use regularization::{BatchNorm, Dropout, LayerNorm};

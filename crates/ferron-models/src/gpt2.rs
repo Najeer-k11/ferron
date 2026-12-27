@@ -8,6 +8,14 @@
 //! logits = ln_f(x) · wteᵀ                             output tied to input embedding
 //! ```
 //!
+//! Optionally one block's MLP is replaced by a [`ProductKeyMemory`] (see
+//! [`MemoryConfig`]): `x = x + memory(ln_2(x))`, a large table of which each
+//! token reads a few rows. Its tensors are named `h.{l}.mem.*`. Its query
+//! batch norm makes it the one layer that differs between training and
+//! evaluation mode: models start in evaluation mode, so call
+//! [`Module::train`] before training and [`Module::eval`] before scoring
+//! or generating.
+//!
 //! Parameter names match the Hugging Face checkpoints (`h.0.attn.c_attn.weight`,
 //! …), whose `Conv1D` weights are stored `[in, out]` — the same layout as
 //! Ferron's [`Linear`], so no transposes are needed when loading.
@@ -26,7 +34,9 @@ use std::collections::HashSet;
 use std::io;
 
 use ferron_autograd::{Var, no_grad};
-use ferron_nn::{LayerNorm, Linear, Module, attention, flat_matmul, packed_attention};
+use ferron_nn::{
+    LayerNorm, Linear, Module, ProductKeyMemory, attention, flat_matmul, packed_attention,
+};
 use ferron_tensor::quant::fake_quantize;
 use ferron_tensor::safetensors::{Dtype, SafeTensors};
 use ferron_tensor::{Rng, Tensor};
@@ -45,7 +55,33 @@ pub struct Gpt2Config {
     pub n_embd: usize,
     pub n_layer: usize,
     pub n_head: usize,
+    /// A product-key memory in place of one block's MLP, or `None` for
+    /// the plain GPT-2 architecture.
+    pub memory: Option<MemoryConfig>,
 }
+
+/// Shape of a [`ProductKeyMemory`] that replaces the MLP of block
+/// [`layer`](Self::layer).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryConfig {
+    /// The block (counted from 0) whose MLP is replaced.
+    pub layer: usize,
+    /// Sub-keys per query half; the memory has `keys²` slots.
+    pub keys: usize,
+    /// Width of each query half.
+    pub key_dim: usize,
+    /// Slots each token reads.
+    pub top_k: usize,
+}
+
+impl MemoryConfig {
+    /// Default `top_k` when a checkpoint does not record one.
+    pub const DEFAULT_TOP_K: usize = 32;
+}
+
+/// Checkpoint metadata key holding [`MemoryConfig::top_k`], the one memory
+/// setting the tensor shapes do not show.
+const TOP_K_KEY: &str = "memory_top_k";
 
 impl Gpt2Config {
     /// GPT-2 small (124M parameters).
@@ -56,12 +92,16 @@ impl Gpt2Config {
             n_embd: 768,
             n_layer: 12,
             n_head: 12,
+            memory: None,
         }
     }
 
     /// Infers the configuration from checkpoint tensor shapes. The head
     /// count is not stored in the weights; every released GPT-2 size uses
-    /// 64-dimensional heads, so `n_head = n_embd / 64`.
+    /// 64-dimensional heads, so `n_head = n_embd / 64`. A memory layer is
+    /// found by its `h.{l}.mem.keys1` tensor; its `top_k` comes from the
+    /// `memory_top_k` metadata entry (default
+    /// [`MemoryConfig::DEFAULT_TOP_K`]).
     pub fn from_safetensors(file: &SafeTensors) -> io::Result<Self> {
         let prefix = checkpoint_prefix(file);
         let shape = |name: &str| {
@@ -85,12 +125,40 @@ impl Gpt2Config {
                 "n_embd {n_embd} is not a multiple of the 64-wide heads"
             )));
         }
+        let mut memory = None;
+        for layer in 0..n_layer {
+            let Some(keys) = file.info(&format!("{prefix}h.{layer}.mem.keys1")) else {
+                continue;
+            };
+            if memory.is_some() {
+                return Err(invalid("checkpoint has more than one memory layer"));
+            }
+            let &[keys, key_dim] = keys.shape.as_slice() else {
+                return Err(invalid(format!(
+                    "h.{layer}.mem.keys1 must be 2-d, got {:?}",
+                    keys.shape
+                )));
+            };
+            let top_k = match file.metadata_value(TOP_K_KEY) {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| invalid(format!("bad {TOP_K_KEY} {v:?}")))?,
+                None => MemoryConfig::DEFAULT_TOP_K.min(keys),
+            };
+            memory = Some(MemoryConfig {
+                layer,
+                keys,
+                key_dim,
+                top_k,
+            });
+        }
         Ok(Self {
             vocab_size: wte[0],
             n_positions: wpe[0],
             n_embd,
             n_layer,
             n_head: n_embd / 64,
+            memory,
         })
     }
 }
@@ -120,8 +188,28 @@ struct Block {
     c_attn: Linear,
     attn_proj: Linear,
     ln_2: LayerNorm,
-    c_fc: Linear,
-    mlp_proj: Linear,
+    ffn: FeedForward,
+}
+
+/// The second half of a block, applied to `ln_2(x)`.
+enum FeedForward {
+    Mlp { c_fc: Linear, c_proj: Linear },
+    Memory(ProductKeyMemory),
+}
+
+impl FeedForward {
+    fn forward(&self, x: &Var) -> Var {
+        match self {
+            Self::Mlp { c_fc, c_proj } => c_proj.forward(&c_fc.forward_gelu(x)),
+            Self::Memory(m) => m.forward(x),
+        }
+    }
+}
+
+/// Memory tensors are lookup tables (keys, values: one row per entry) or
+/// the query projection.
+fn is_memory_table(name: &str) -> bool {
+    name.contains(".mem.keys") || name.ends_with(".mem.values")
 }
 
 /// A GPT-2 language model.
@@ -152,13 +240,17 @@ fn load_layer_norm(init: &mut Init, name: &str, dim: usize) -> io::Result<LayerN
 impl Gpt2 {
     /// A randomly initialized model, following GPT-2's scheme: weights from
     /// N(0, 0.02²), residual projections scaled by 1/√(2·n_layer), zero
-    /// biases, unit layer-norm scales.
+    /// biases, unit layer-norm scales. A memory's keys and values are drawn
+    /// from N(0, 1/width) as in the product-key memory paper, so that
+    /// scores of the normalized query start with unit variance.
     pub fn new(config: Gpt2Config, rng: &mut Rng) -> Self {
         let proj_std = 0.02 / (2.0 * config.n_layer as f32).sqrt();
         Self::build(config, |name, shape| {
-            Ok(if name.ends_with(".bias") {
+            Ok(if is_memory_table(name) {
+                Tensor::randn(shape, 0.0, 1.0 / (shape[1] as f32).sqrt(), rng)
+            } else if name.ends_with(".bias") || name.ends_with(".running_mean") {
                 Tensor::zeros(shape)
-            } else if name.contains("ln_") {
+            } else if name.contains("ln_") || name.contains(".bn_q.") {
                 Tensor::ones(shape)
             } else if name.ends_with("c_proj.weight") {
                 Tensor::randn(shape, 0.0, proj_std, rng)
@@ -218,17 +310,57 @@ impl Gpt2 {
             "n_embd {d} must be divisible by n_head {}",
             config.n_head
         );
+        if let Some(m) = config.memory {
+            assert!(
+                m.layer < config.n_layer,
+                "memory layer {} is beyond the {} blocks",
+                m.layer,
+                config.n_layer
+            );
+        }
         let init = &mut init;
         let mut blocks = Vec::with_capacity(config.n_layer);
         for l in 0..config.n_layer {
             let h = format!("h.{l}");
+            let ln_1 = load_layer_norm(init, &format!("{h}.ln_1"), d)?;
+            let c_attn = load_linear(init, &format!("{h}.attn.c_attn"), d, 3 * d)?;
+            let attn_proj = load_linear(init, &format!("{h}.attn.c_proj"), d, d)?;
+            let ln_2 = load_layer_norm(init, &format!("{h}.ln_2"), d)?;
+            let ffn = match config.memory {
+                Some(m) if m.layer == l => {
+                    let mem = format!("{h}.mem");
+                    let q = 2 * m.key_dim;
+                    let memory = ProductKeyMemory::from_tensors(
+                        init(&format!("{mem}.query.weight"), &[d, q])?,
+                        init(&format!("{mem}.keys1"), &[m.keys, m.key_dim])?,
+                        init(&format!("{mem}.keys2"), &[m.keys, m.key_dim])?,
+                        init(&format!("{mem}.values"), &[m.keys * m.keys, d])?,
+                        m.top_k,
+                    );
+                    let bn = &memory.query_norm;
+                    bn.gamma
+                        .set_value(init(&format!("{mem}.bn_q.weight"), &[q])?);
+                    bn.beta.set_value(init(&format!("{mem}.bn_q.bias"), &[q])?);
+                    bn.set_running_stats(
+                        init(&format!("{mem}.bn_q.running_mean"), &[q])?,
+                        init(&format!("{mem}.bn_q.running_var"), &[q])?,
+                    );
+                    // Inference by default; `train()` switches to batch
+                    // statistics.
+                    memory.set_training(false);
+                    FeedForward::Memory(memory)
+                }
+                _ => FeedForward::Mlp {
+                    c_fc: load_linear(init, &format!("{h}.mlp.c_fc"), d, 4 * d)?,
+                    c_proj: load_linear(init, &format!("{h}.mlp.c_proj"), 4 * d, d)?,
+                },
+            };
             blocks.push(Block {
-                ln_1: load_layer_norm(init, &format!("{h}.ln_1"), d)?,
-                c_attn: load_linear(init, &format!("{h}.attn.c_attn"), d, 3 * d)?,
-                attn_proj: load_linear(init, &format!("{h}.attn.c_proj"), d, d)?,
-                ln_2: load_layer_norm(init, &format!("{h}.ln_2"), d)?,
-                c_fc: load_linear(init, &format!("{h}.mlp.c_fc"), d, 4 * d)?,
-                mlp_proj: load_linear(init, &format!("{h}.mlp.c_proj"), 4 * d, d)?,
+                ln_1,
+                c_attn,
+                attn_proj,
+                ln_2,
+                ffn,
             });
         }
         let ln_f = load_layer_norm(init, "ln_f", d)?;
@@ -268,10 +400,45 @@ impl Gpt2 {
             push_linear(&mut out, &format!("{h}.attn.c_attn"), &b.c_attn);
             push_linear(&mut out, &format!("{h}.attn.c_proj"), &b.attn_proj);
             push_ln(&mut out, &format!("{h}.ln_2"), &b.ln_2);
-            push_linear(&mut out, &format!("{h}.mlp.c_fc"), &b.c_fc);
-            push_linear(&mut out, &format!("{h}.mlp.c_proj"), &b.mlp_proj);
+            match &b.ffn {
+                FeedForward::Mlp { c_fc, c_proj } => {
+                    push_linear(&mut out, &format!("{h}.mlp.c_fc"), c_fc);
+                    push_linear(&mut out, &format!("{h}.mlp.c_proj"), c_proj);
+                }
+                FeedForward::Memory(m) => {
+                    out.push((format!("{h}.mem.query.weight"), m.query.weight.clone()));
+                    let bn = &m.query_norm;
+                    out.push((format!("{h}.mem.bn_q.weight"), bn.gamma.clone()));
+                    out.push((format!("{h}.mem.bn_q.bias"), bn.beta.clone()));
+                    out.push((format!("{h}.mem.keys1"), m.keys1.clone()));
+                    out.push((format!("{h}.mem.keys2"), m.keys2.clone()));
+                    out.push((format!("{h}.mem.values"), m.values.clone()));
+                }
+            }
         }
         push_ln(&mut out, "ln_f", &self.ln_f);
+        out
+    }
+
+    /// Non-trainable state with its checkpoint name: a memory's running
+    /// query statistics (`h.{l}.mem.bn_q.running_mean`, `running_var`).
+    pub fn named_buffers(&self) -> Vec<(String, Var)> {
+        let mut out = Vec::new();
+        for (l, b) in self.blocks.iter().enumerate() {
+            if let FeedForward::Memory(m) = &b.ffn {
+                let [mean, var] = <[Var; 2]>::try_from(m.query_norm.buffers())
+                    .unwrap_or_else(|_| unreachable!("batch norm has two buffers"));
+                out.push((format!("h.{l}.mem.bn_q.running_mean"), mean));
+                out.push((format!("h.{l}.mem.bn_q.running_var"), var));
+            }
+        }
+        out
+    }
+
+    /// Everything a checkpoint stores: parameters, then buffers.
+    pub fn named_state(&self) -> Vec<(String, Var)> {
+        let mut out = self.named_parameters();
+        out.extend(self.named_buffers());
         out
     }
 
@@ -290,22 +457,45 @@ impl Gpt2 {
         path: impl AsRef<std::path::Path>,
         dtype: Dtype,
     ) -> io::Result<()> {
-        let named = self.named_parameters();
+        let named = self.named_state();
         let values: Vec<Tensor> = named.iter().map(|(_, v)| v.value().clone()).collect();
         let entries: Vec<(&str, &Tensor)> = named
             .iter()
             .zip(&values)
             .map(|((n, _), t)| (n.as_str(), t))
             .collect();
-        ferron_tensor::safetensors::save_as(path, &entries, dtype, &[("format", "pt")])
+        let meta = self.checkpoint_metadata();
+        let meta: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ferron_tensor::safetensors::save_as(path, &entries, dtype, &meta)
+    }
+
+    /// Metadata a checkpoint of this model needs besides its tensors:
+    /// `format = pt`, and the memory's `top_k` if it has one. Code that
+    /// writes [`named_parameters`](Self::named_parameters) itself should
+    /// store these too.
+    pub fn checkpoint_metadata(&self) -> Vec<(&'static str, String)> {
+        let mut meta = vec![("format", "pt".to_string())];
+        if let Some(m) = self.config.memory {
+            meta.push((TOP_K_KEY, m.top_k.to_string()));
+        }
+        meta
+    }
+
+    /// The memory layer, if the model has one.
+    pub fn memory(&self) -> Option<&ProductKeyMemory> {
+        self.blocks.iter().find_map(|b| match &b.ffn {
+            FeedForward::Memory(m) => Some(m),
+            FeedForward::Mlp { .. } => None,
+        })
     }
 
     /// Rounds every weight matrix and embedding to `bits`-bit integers and
     /// back (see [`fake_quantize`]), to measure what storing them that way
     /// would cost in quality. Each output channel gets its own scale: a
     /// column of a linear layer's `[in, out]` weight, a row of an embedding
-    /// (for the tied output layer, one row per vocabulary entry). Biases and
-    /// layer norms, under 1% of the parameters, are left alone.
+    /// (for the tied output layer, one row per vocabulary entry), a row of a
+    /// memory's keys or values. Biases and layer norms, under 1% of the
+    /// parameters, are left alone.
     ///
     /// The model still computes in `f32`, so this changes neither its
     /// memory use nor its speed. Returns the bytes the parameters would
@@ -319,7 +509,9 @@ impl Gpt2 {
                 bytes += numel * 4;
                 continue;
             }
-            let axis = usize::from(!matches!(name.as_str(), "wte.weight" | "wpe.weight"));
+            let by_row =
+                matches!(name.as_str(), "wte.weight" | "wpe.weight") || is_memory_table(&name);
+            let axis = usize::from(!by_row);
             let rounded = fake_quantize(&p.value(), axis, bits);
             p.set_value(rounded);
             bytes += (numel * bits as usize).div_ceil(8) + shape[axis] * 4;
@@ -394,8 +586,7 @@ impl Gpt2 {
         for (l, b) in self.blocks.iter().enumerate() {
             let layer_cache = cache.as_deref_mut().map(|c| &mut c.layers[l]);
             x = x.add(&self.attention(b, &b.ln_1.forward(&x), layer_cache));
-            let h = b.c_fc.forward_gelu(&b.ln_2.forward(&x));
-            x = x.add(&b.mlp_proj.forward(&h));
+            x = x.add(&b.ffn.forward(&b.ln_2.forward(&x)));
         }
         if let Some(c) = cache {
             c.len = past + t;
@@ -588,5 +779,17 @@ impl Module for Gpt2 {
             .into_iter()
             .map(|(_, v)| v)
             .collect()
+    }
+
+    fn buffers(&self) -> Vec<Var> {
+        self.named_buffers().into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Only a memory layer behaves differently: its query batch norm uses
+    /// batch statistics in training mode. Models start in evaluation mode.
+    fn set_training(&self, training: bool) {
+        if let Some(m) = self.memory() {
+            m.set_training(training);
+        }
     }
 }

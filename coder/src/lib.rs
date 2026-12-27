@@ -91,6 +91,7 @@ pub fn preset(name: &str, vocab_size: usize) -> Option<Gpt2Config> {
         n_embd,
         n_layer,
         n_head: n_embd / 64,
+        memory: None,
     })
 }
 
@@ -500,6 +501,7 @@ mod tests {
                 n_embd: 16,
                 n_layer: 1,
                 n_head: 1,
+                memory: None,
             },
             &mut Rng::new(0),
         );

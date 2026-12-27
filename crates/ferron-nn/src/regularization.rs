@@ -120,6 +120,28 @@ impl BatchNorm {
         self.running_var.value().clone()
     }
 
+    /// Replaces the running mean and variance (e.g. when loading saved
+    /// weights).
+    ///
+    /// # Panics
+    /// If either is not `[features]`.
+    pub fn set_running_stats(&self, mean: Tensor, var: Tensor) {
+        let f = self.gamma.value().numel();
+        assert!(
+            mean.shape() == [f] && var.shape() == [f],
+            "running statistics must be [{f}], got {:?} and {:?}",
+            mean.shape(),
+            var.shape()
+        );
+        self.running_mean.set_value(mean);
+        self.running_var.set_value(var);
+    }
+
+    /// Whether the layer is in training mode (batch statistics).
+    pub fn is_training(&self) -> bool {
+        self.training.get()
+    }
+
     fn update_running(stat: &Var, batch: &Tensor, momentum: f32) {
         // Tensor ops, so statistics stay on whatever device they live on.
         let batch = batch.reshape(stat.value().shape());

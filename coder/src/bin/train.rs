@@ -20,6 +20,15 @@
 //! `--bf16` computes matrix products on the BF16 tensor cores (FP32
 //! weights, optimizer state and accumulation): about 1.4× faster per step.
 //!
+//! `--memory-layer L` replaces block L's MLP with a product-key memory
+//! (`ferron_nn::ProductKeyMemory`): `--memory-keys K` (default 256) gives
+//! K² slots, each token reads `--memory-topk` (32) of them through
+//! `--memory-key-dim`-wide (128) query halves. The memory's keys and values
+//! train without weight decay, at `--memory-lr-mult` (1) times the learning
+//! rate. Such runs live in `runs/coder-<preset>-mem` (and `-mem-mine`), so
+//! they never touch the plain model's runs; pass the flag again to resume
+//! or fine-tune them. Evaluations report the share of slots read.
+//!
 //! A temperature guard pauses training whenever the GPU reaches
 //! `--max-gpu-temp` (default 70 °C) or the CPU `--max-cpu-temp` (85 °C),
 //! until both have cooled 5 °C below their limits.
@@ -35,7 +44,7 @@ use coder::{
 };
 use ferron_autograd::Var;
 use ferron_cuda::Device;
-use ferron_models::Gpt2;
+use ferron_models::{Gpt2, MemoryConfig};
 use ferron_nn::{Module, loss};
 use ferron_optim::schedule::{CosineAnnealing, LrSchedule, Warmup};
 use ferron_optim::{Adam, Optimizer, clip_grad_norm_tensor};
@@ -61,6 +70,8 @@ struct Settings {
     weight_decay: f32,
     clip: f32,
     seed: u64,
+    /// Learning-rate factor for the memory's keys and values.
+    memory_lr_mult: f32,
 }
 
 impl Settings {
@@ -85,6 +96,7 @@ impl Settings {
             weight_decay: args.parse("--weight-decay", 0.1),
             clip: args.parse("--clip", 1.0),
             seed: args.parse("--seed", 1),
+            memory_lr_mult: args.parse("--memory-lr-mult", 1.0),
         }
     }
 
@@ -101,6 +113,7 @@ impl Settings {
             ("weight_decay", self.weight_decay.to_string()),
             ("clip", self.clip.to_string()),
             ("seed", self.seed.to_string()),
+            ("memory_lr_mult", self.memory_lr_mult.to_string()),
         ]
     }
 
@@ -129,6 +142,12 @@ impl Settings {
             weight_decay: num("weight_decay") as f32,
             clip: num("clip") as f32,
             seed: num("seed") as u64,
+            // Checkpoints from before memory layers do not have it.
+            memory_lr_mult: pairs
+                .iter()
+                .find(|(k, _)| k == "memory_lr_mult")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(1.0),
         }
     }
 
@@ -145,7 +164,15 @@ fn main() {
     );
     let mut settings = Settings::from_args(&args);
     let finetune = settings.stage == "finetune";
-    let pretrain_dir = format!("runs/coder-{}", settings.preset);
+    let memory_layer: Option<usize> = args.value("--memory-layer").map(|v| {
+        v.parse()
+            .unwrap_or_else(|_| exit_with("--memory-layer takes a block number"))
+    });
+    let pretrain_dir = format!(
+        "runs/coder-{}{}",
+        settings.preset,
+        if memory_layer.is_some() { "-mem" } else { "" }
+    );
     let run = RunDir::new(args.value("--run").unwrap_or_else(|| {
         if finetune {
             format!("{pretrain_dir}-mine")
@@ -201,10 +228,27 @@ fn main() {
         println!("fine-tuning from {init}");
         m
     } else {
-        let config = preset(&settings.preset, completer.tok.vocab_size())
+        let mut config = preset(&settings.preset, completer.tok.vocab_size())
             .unwrap_or_else(|| exit_with(&format!("unknown --preset; choose one of {PRESETS}")));
+        config.memory = memory_config(&args, memory_layer, config.n_layer);
         Gpt2::new(config, &mut Rng::new(settings.seed))
     };
+    // Resuming or fine-tuning takes the layout from the weights; it must be
+    // the one the flags ask for.
+    if resuming || finetune {
+        let cfg = model.config();
+        let has = cfg.memory;
+        let ok = match memory_layer {
+            None => has.is_none(),
+            Some(_) if finetune => has.is_some(),
+            Some(l) => has == memory_config(&args, Some(l), cfg.n_layer),
+        };
+        if !ok {
+            exit_with(&format!(
+                "the weights have memory {has:?}, which the --memory-* flags do not match"
+            ));
+        }
+    }
     let device = if args.flag("--cpu") {
         None
     } else {
@@ -222,24 +266,37 @@ fn main() {
     }
 
     // AdamW: weight decay on matrices (incl. embeddings), not on biases or
-    // layer-norm parameters.
+    // layer-norm parameters. A memory's keys and values get their own
+    // group without decay: every row would shrink each step, also the many
+    // that no token read.
     let params = model.parameters();
-    let (decay, no_decay): (Vec<Var>, Vec<Var>) =
-        params.iter().cloned().partition(|p| p.shape().len() >= 2);
+    let (table, rest): (Vec<_>, Vec<_>) = model
+        .named_parameters()
+        .into_iter()
+        .partition(|(n, _)| n.contains(".mem.keys") || n.ends_with(".mem.values"));
+    let (decay, no_decay): (Vec<Var>, Vec<Var>) = rest
+        .into_iter()
+        .map(|(_, p)| p)
+        .partition(|p| p.shape().len() >= 2);
     let make = |ps: Vec<Var>, wd: f32| Adam::new(ps, settings.lr).betas(0.9, 0.95).weight_decay(wd);
     let mut opt_decay = make(decay, settings.weight_decay);
     let mut opt_plain = make(no_decay, 0.0);
+    let mut opt_memory =
+        (!table.is_empty()).then(|| make(table.into_iter().map(|(_, p)| p).collect(), 0.0));
 
     let mut progress = Progress {
         best_val: f32::INFINITY,
         ..Default::default()
     };
     if resuming {
-        let (saved, p) = run
-            .load_training_state(&mut [("decay", &mut opt_decay), ("plain", &mut opt_plain)])
-            .unwrap_or_else(|e| {
-                exit_with(&format!("cannot resume from {}: {e}", run.dir.display()))
-            });
+        let mut groups: Vec<(&str, &mut Adam)> =
+            vec![("decay", &mut opt_decay), ("plain", &mut opt_plain)];
+        if let Some(o) = opt_memory.as_mut() {
+            groups.push(("memory", o));
+        }
+        let (saved, p) = run.load_training_state(&mut groups).unwrap_or_else(|e| {
+            exit_with(&format!("cannot resume from {}: {e}", run.dir.display()))
+        });
         let steps_override = args.value("--steps").map(|_| settings.steps);
         settings = Settings::from_pairs(&saved);
         if let Some(s) = steps_override {
@@ -249,6 +306,9 @@ fn main() {
         // Learning rates are set from the schedule every step.
         opt_decay.set_lr(settings.lr);
         opt_plain.set_lr(settings.lr);
+        if let Some(o) = opt_memory.as_mut() {
+            o.set_lr(settings.lr * settings.memory_lr_mult);
+        }
     }
     let history_path = run.dir.join("history.csv");
     let mut history = std::fs::read_to_string(&history_path)
@@ -268,6 +328,21 @@ fn main() {
         cfg.vocab_size,
         cfg.n_positions,
     );
+    if let (Some(m), Some(mc)) = (model.memory(), cfg.memory) {
+        println!(
+            "memory in block {}: {} slots ({:.1}M parameters), {} read per token, \
+             learning rate ×{}",
+            mc.layer,
+            m.slots(),
+            m.parameters()
+                .iter()
+                .map(|p| p.value().numel())
+                .sum::<usize>() as f64
+                / 1e6,
+            m.top_k(),
+            settings.memory_lr_mult
+        );
+    }
     println!(
         "data: {:.1}M training tokens, {:.2}M validation; {} tokens/step ({}×{} ×{} accumulated); \
          {} steps = {:.2} epochs",
@@ -313,14 +388,9 @@ fn main() {
     let seconds_before = progress.seconds;
     let mut window = (Instant::now(), progress.step, None::<Tensor>);
 
-    let save = |progress: &Progress, opt_decay: &Adam, opt_plain: &Adam, history: &History| {
-        run.save(
-            &model,
-            &settings.to_pairs(),
-            &[("decay", opt_decay), ("plain", opt_plain)],
-            progress,
-        )
-        .unwrap_or_else(|e| exit_with(&format!("saving checkpoint: {e}")));
+    let save = |progress: &Progress, groups: &[(&str, &Adam)], history: &History| {
+        run.save(&model, &settings.to_pairs(), groups, progress)
+            .unwrap_or_else(|e| exit_with(&format!("saving checkpoint: {e}")));
         history.save_csv(&history_path).expect("write history");
         if history.get("train loss").is_some() {
             loss_chart(history)
@@ -329,11 +399,17 @@ fn main() {
         }
     };
 
+    // Training mode: a memory's query norm uses batch statistics (and
+    // updates its running ones). Evaluation switches to the running ones.
+    model.train();
     while progress.step < settings.steps {
         let step = progress.step;
         let lr = schedule.lr(step);
         opt_decay.set_lr(lr);
         opt_plain.set_lr(lr);
+        if let Some(o) = opt_memory.as_mut() {
+            o.set_lr(lr * settings.memory_lr_mult);
+        }
 
         // A fresh generator per step: resuming replays the same batches.
         let mut rng =
@@ -357,6 +433,10 @@ fn main() {
         opt_plain.step();
         opt_decay.zero_grad();
         opt_plain.zero_grad();
+        if let Some(o) = opt_memory.as_mut() {
+            o.step();
+            o.zero_grad();
+        }
         progress.step += 1;
         progress.tokens += settings.tokens_per_step() as u64;
         // Losses stay on the GPU and are summed there; reading one every
@@ -393,7 +473,17 @@ fn main() {
 
         if done.is_multiple_of(eval_every) || done == settings.steps {
             let t = Instant::now();
+            model.eval();
+            if let Some(m) = model.memory() {
+                m.reset_slot_hits();
+            }
             let val = held_out_loss(&model, &val_batches, settings.batch, settings.seq);
+            if let Some(m) = model.memory() {
+                println!(
+                    "  memory: {:.1}% of slots read on the validation batches",
+                    100.0 * m.usage()
+                );
+            }
             let mine = if finetune {
                 val
             } else {
@@ -424,6 +514,7 @@ fn main() {
                 .expect("open samples.txt");
             writeln!(f, "=== step {done}, my code loss {mine:.4} ===\n{sample}\n")
                 .expect("write sample");
+            model.train();
             // Evaluation time is not training time.
             window.0 += t.elapsed();
         }
@@ -440,7 +531,11 @@ fn main() {
         {
             progress.seconds = seconds_before + session.elapsed().as_secs_f64();
             let t = Instant::now();
-            save(&progress, &opt_decay, &opt_plain, &history);
+            let mut groups = vec![("decay", &opt_decay), ("plain", &opt_plain)];
+            if let Some(o) = &opt_memory {
+                groups.push(("memory", o));
+            }
+            save(&progress, &groups, &history);
             println!(
                 "  checkpoint saved at step {done} ({:.1}s)",
                 t.elapsed().as_secs_f64()
@@ -470,6 +565,27 @@ fn main() {
         best_path.display(),
         hms(thermal.paused.as_secs_f64())
     );
+}
+
+/// The memory layout the `--memory-*` flags ask for, if `--memory-layer`
+/// was given.
+fn memory_config(args: &Args, layer: Option<usize>, n_layer: usize) -> Option<MemoryConfig> {
+    let layer = layer?;
+    let m = MemoryConfig {
+        layer,
+        keys: args.parse("--memory-keys", 256),
+        key_dim: args.parse("--memory-key-dim", 128),
+        top_k: args.parse("--memory-topk", 32),
+    };
+    if layer >= n_layer {
+        exit_with(&format!(
+            "--memory-layer {layer}: the model has blocks 0..{n_layer}"
+        ));
+    }
+    if m.key_dim == 0 || !(1..=m.keys).contains(&m.top_k) {
+        exit_with("--memory-topk must be between 1 and --memory-keys, --memory-key-dim above 0");
+    }
+    Some(m)
 }
 
 /// A fixed Flutter snippet and the model's (greedy) continuation of it.
