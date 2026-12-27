@@ -1135,3 +1135,41 @@ fn product_key_memory_trains_the_same_on_the_gpu() {
         assert_close(&ga, &gb, 1e-3, "memory gradient");
     }
 }
+
+#[test]
+fn row_operations_by_index_match_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    let mut rng = Rng::new(9900);
+    let mut pick = |n: usize, rows: usize| -> Vec<usize> {
+        (0..n)
+            .map(|_| (rng.next_u64() % rows as u64) as usize)
+            .collect()
+    };
+    // Widths below, at and above a warp; skewed and sparse destinations.
+    for &(rows_a, rows_b, width, n) in &[(1, 1, 1, 1), (40, 9, 31, 300), (500, 1024, 128, 20000)] {
+        let what = format!("{rows_a}/{rows_b} rows of {width}, {n} entries");
+        let a = randn(&[rows_a, width], 9901);
+        let b = randn(&[rows_b, width], 9902);
+        let (ai, bi) = (pick(n, rows_a), pick(n, rows_b));
+        let want = a.gather_dot(&ai, &b, &bi);
+        let got = a.to_device(dev).gather_dot(&ai, &b.to_device(dev), &bi);
+        assert!(got.is_on_device(), "{what}");
+        assert_close(&got, &want, 1e-4, &format!("gather_dot {what}"));
+
+        let w = randn(&[n], 9903);
+        for rows in [rows_b, 100_000] {
+            let dest = pick(n, rows);
+            let want = a.scatter_weighted(&ai, &w, &dest, rows);
+            let got = a
+                .to_device(dev)
+                .scatter_weighted(&ai, &w.to_device(dev), &dest, rows);
+            assert!(got.is_on_device(), "{what}");
+            assert_close(
+                &got,
+                &want,
+                1e-4,
+                &format!("scatter_weighted {what} into {rows}"),
+            );
+        }
+    }
+}

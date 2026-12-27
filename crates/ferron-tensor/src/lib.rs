@@ -18,6 +18,7 @@ mod attention;
 mod conv;
 pub mod device;
 mod display;
+mod gather;
 mod gemm;
 pub mod io;
 mod join;

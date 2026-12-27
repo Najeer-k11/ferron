@@ -219,34 +219,32 @@ impl Module for ProductKeyMemory {
         let shape = input.shape();
         let dim = *shape.last().expect("memory input needs dimensions");
         let n: usize = shape[..shape.len() - 1].iter().product();
-        let (heads, keys, h, k) = (self.heads(), self.keys(), self.key_dim(), self.top_k);
+        let (heads, h, k) = (self.heads(), self.key_dim(), self.top_k);
         let x = input.reshape(&[n, dim]);
         let q = self.query_norm.forward(&self.query.forward(&x));
         let (slots, sub1, sub2) = self.select(&q.value(), n);
 
-        // The chosen pairs' scores again, now through the graph: each
-        // (input, head)'s k selected sub-keys [k, h] times its query half.
-        let q = q.reshape(&[n * heads, 2 * h]);
-        let score = |keys_v: &Var, sub: &[usize], offset: usize| {
-            keys_v
-                .reshape(&[heads * keys, h])
-                .select_rows(sub)
-                .reshape(&[n * heads, k, h])
-                .matmul(&q.narrow(-1, offset, h).reshape(&[n * heads, h, 1]))
-                .reshape(&[n * heads, k])
-        };
-        let weights = score(&self.keys1, &sub1, 0)
-            .add(&score(&self.keys2, &sub2, h))
-            .softmax(-1);
-        let read = self
-            .values
-            .select_rows(&slots)
-            .reshape(&[n * heads, k, dim]);
-        let per_head = weights.reshape(&[n * heads, 1, k]).matmul(&read);
-        per_head
-            .reshape(&[n, heads, dim])
-            .sum_axis(1, false)
-            .reshape(&shape)
+        // The chosen pairs' scores again, now through the graph, and the
+        // weighted read of their values: straight from the tables, without
+        // gathering the k rows per (input, head) first.
+        let reads = n * heads * k;
+        // The query as rows of key_dim: (input, head) r has its first half
+        // at row 2r and its second at 2r + 1; read j belongs to r = j / k.
+        let half1: Vec<usize> = (0..reads).map(|j| 2 * (j / k)).collect();
+        let half2: Vec<usize> = half1.iter().map(|&r| r + 1).collect();
+        let scores = key_scores(
+            &q,
+            [&self.keys1, &self.keys2],
+            [half1, half2],
+            [sub1, sub2],
+            h,
+        );
+        let weights = scores
+            .reshape(&[n * heads, k])
+            .softmax(-1)
+            .reshape(&[reads]);
+        let input_of: Vec<usize> = (0..reads).map(|j| j / (heads * k)).collect();
+        weighted_read(&weights, &self.values, slots, input_of, n).reshape(&shape)
     }
 
     fn parameters(&self) -> Vec<Var> {
@@ -263,4 +261,81 @@ impl Module for ProductKeyMemory {
     fn set_training(&self, training: bool) {
         self.query_norm.set_training(training);
     }
+}
+
+/// Scores of the chosen sub-key pairs, `[reads]`: for read `j`,
+/// `q_rows[half1[j]] · K₁[sub1[j]] + q_rows[half2[j]] · K₂[sub2[j]]`, with
+/// the query `q` seen as rows of `width` and both key tables as
+/// `[heads·keys, width]`.
+fn key_scores(
+    q: &Var,
+    keys: [&Var; 2],
+    halves: [Vec<usize>; 2],
+    subs: [Vec<usize>; 2],
+    width: usize,
+) -> Var {
+    let rows = move |t: &Tensor| t.reshape(&[t.numel() / width, width]);
+    let (q_rows, k1, k2) = (
+        rows(&q.value()),
+        rows(&keys[0].value()),
+        rows(&keys[1].value()),
+    );
+    let value = q_rows
+        .gather_dot(&halves[0], &k1, &subs[0])
+        .add(&q_rows.gather_dot(&halves[1], &k2, &subs[1]));
+    Var::from_op(
+        "memory_key_scores",
+        value,
+        vec![q.clone(), keys[0].clone(), keys[1].clone()],
+        move |g, p, _| {
+            let q_rows = rows(&p[0].value());
+            let q_count = q_rows.shape()[0];
+            let tables = [rows(&p[1].value()), rows(&p[2].value())];
+            // dq: each query half gathers its reads' keys, weighted by the
+            // score gradient; dK: each key gathers the queries that read it.
+            let dq = p[0].requires_grad().then(|| {
+                let part = |t: usize| tables[t].scatter_weighted(&subs[t], g, &halves[t], q_count);
+                part(0).add(&part(1)).reshape(&p[0].shape())
+            });
+            let dk = |t: usize| {
+                p[t + 1].requires_grad().then(|| {
+                    q_rows
+                        .scatter_weighted(&halves[t], g, &subs[t], tables[t].shape()[0])
+                        .reshape(&p[t + 1].shape())
+                })
+            };
+            vec![dq, dk(0), dk(1)]
+        },
+    )
+}
+
+/// The weighted read `[inputs, dim]`: input `i` sums `weights[j] ·
+/// values[slots[j]]` over the reads `j` with `input_of[j] = i`.
+fn weighted_read(
+    weights: &Var,
+    values: &Var,
+    slots: Vec<usize>,
+    input_of: Vec<usize>,
+    inputs: usize,
+) -> Var {
+    let value = values
+        .value()
+        .scatter_weighted(&slots, &weights.value(), &input_of, inputs);
+    Var::from_op(
+        "memory_read",
+        value,
+        vec![weights.clone(), values.clone()],
+        move |g, p, _| {
+            let (w, v) = (p[0].value(), p[1].value());
+            // dw[j] = g[input_of[j]] · values[slots[j]]; each value row
+            // gathers the output gradients of the inputs that read it.
+            let dw = p[0]
+                .requires_grad()
+                .then(|| g.gather_dot(&input_of, &v, &slots));
+            let dv = p[1]
+                .requires_grad()
+                .then(|| g.scatter_weighted(&input_of, &w, &slots, v.shape()[0]));
+            vec![dw, dv]
+        },
+    )
 }

@@ -534,6 +534,66 @@ impl Device {
                 let db = self.reduce(ReduceOp::Sum, &pb, 1, chunks, dim)?;
                 return Ok(vec![dx, dg, db]);
             }
+            DeviceOp::GatherDot {
+                a,
+                b,
+                a_rows,
+                b_rows,
+                width,
+            } => {
+                let n = a_rows.len();
+                let (a, b) = (self.buffer(a)?, self.buffer(b)?);
+                let out = Buffer::alloc(self, n)?;
+                let ai =
+                    Buffer::upload_i32(self, a_rows.iter().copied())?.ok_or(Fail::Unsupported)?;
+                let bi =
+                    Buffer::upload_i32(self, b_rows.iter().copied())?.ok_or(Fail::Unsupported)?;
+                let blocks = u32::try_from(n.div_ceil(8)).map_err(|_| Fail::Unsupported)?;
+                let args = [
+                    int(n)?,
+                    int(width)?,
+                    ai.arg(),
+                    bi.arg(),
+                    a.arg(),
+                    b.arg(),
+                    out.arg(),
+                ];
+                self.launch("gather_dot", (blocks, 1, 1), (256, 1, 1), &args)?;
+                out
+            }
+            DeviceOp::ScatterWeighted {
+                src,
+                weights,
+                src_rows,
+                dest_rows,
+                rows,
+                width,
+            } => {
+                let (x, w) = (self.buffer(src)?, self.buffer(weights)?);
+                let out = Buffer::zeros(self, rows * width)?;
+                let (order, dests, offsets) = group_by_destination(dest_rows, rows);
+                let touched = dests.len();
+                if touched > 0 && width > 0 {
+                    let upload = |v: &[usize]| {
+                        Buffer::upload_i32(self, v.iter().copied())?.ok_or(Fail::Unsupported)
+                    };
+                    let (dests, offsets) = (upload(&dests)?, upload(&offsets)?);
+                    let (order, src_idx) = (upload(&order)?, upload(src_rows)?);
+                    let args = [
+                        int(touched)?,
+                        int(width)?,
+                        dests.arg(),
+                        offsets.arg(),
+                        order.arg(),
+                        src_idx.arg(),
+                        w.arg(),
+                        x.arg(),
+                        out.arg(),
+                    ];
+                    self.launch_n("scatter_weighted", touched * width, &args)?;
+                }
+                out
+            }
             DeviceOp::ProductKeyTopK {
                 s1,
                 s2,
@@ -1146,7 +1206,8 @@ fn padded(values: &[usize], fill: usize) -> Result<Vec<Arg>> {
 /// in their original order, like the CPU), the touched destinations, and
 /// where each one's rows start in that order (plus a final end).
 ///
-/// A counting sort, linear in the indices and the output rows, when the
+/// Indices that are already sorted need one pass. Otherwise a counting
+/// sort, linear in the indices and the output rows, when the
 /// output is not much larger than the index list (embedding and memory
 /// gradients); otherwise a comparison sort, which only pays for the
 /// destinations actually touched. Both give the same result.
@@ -1154,6 +1215,18 @@ fn group_by_destination(indices: &[usize], rows: usize) -> (Vec<usize>, Vec<usiz
     let n = indices.len();
     let mut dests = Vec::new();
     let mut offsets = Vec::new();
+    if indices.is_sorted() {
+        // Already grouped (a weighted read's outputs): runs of equal
+        // destinations, in order.
+        for (j, &d) in indices.iter().enumerate() {
+            if dests.last() != Some(&d) {
+                dests.push(d);
+                offsets.push(j);
+            }
+        }
+        offsets.push(n);
+        return ((0..n).collect(), dests, offsets);
+    }
     if rows <= 4 * n + 4096 {
         // start[d]: where destination d's rows begin.
         let mut start = vec![0usize; rows + 1];
@@ -1201,15 +1274,23 @@ mod tests {
             x ^= x << 17;
             (x % m as u64) as usize
         };
-        for &(n, rows) in &[
+        for (case, &(n, rows)) in [
             (0, 5),
             (1, 1),
             (10, 3),
             (1000, 64),
             (500, 100_000),
             (300, 4000),
-        ] {
-            let indices: Vec<usize> = (0..n).map(|_| next(rows)).collect();
+            (1000, 64),
+            (500, 100_000),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut indices: Vec<usize> = (0..n).map(|_| next(rows)).collect();
+            if case >= 6 {
+                indices.sort_unstable(); // the already-sorted path
+            }
             let got = group_by_destination(&indices, rows);
             // The comparison-sort path, as a reference.
             let mut order: Vec<usize> = (0..n).collect();

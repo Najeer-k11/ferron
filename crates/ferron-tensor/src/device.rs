@@ -339,6 +339,28 @@ pub enum DeviceOp<'a> {
         rows: usize,
         dim: usize,
     },
+    /// Dot products of indexed rows (see [`Tensor::gather_dot`]): `a` and
+    /// `b` are matrices of `width` columns; outputs `a_rows.len()` values.
+    /// Indices are already bounds-checked.
+    GatherDot {
+        a: &'a DeviceBuffer,
+        b: &'a DeviceBuffer,
+        a_rows: &'a [usize],
+        b_rows: &'a [usize],
+        width: usize,
+    },
+    /// Weighted rows grouped by destination (see
+    /// [`Tensor::scatter_weighted`]): `out[dest_rows[j]] += weights[j] ·
+    /// src[src_rows[j]]`, each destination summed in increasing `j`;
+    /// outputs `rows·width`. Indices are already bounds-checked.
+    ScatterWeighted {
+        src: &'a DeviceBuffer,
+        weights: &'a DeviceBuffer,
+        src_rows: &'a [usize],
+        dest_rows: &'a [usize],
+        rows: usize,
+        width: usize,
+    },
     /// Product-key search (see [`Tensor::product_key_top_k`]): `s1` and
     /// `s2` hold `rows` rows of `keys` scores. Outputs, row by row, the `k`
     /// best slots `i·keys + j` as `f32` (`rows·k`), best first, in the

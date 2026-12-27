@@ -1940,3 +1940,45 @@ extern "C" __global__ void product_key_topk(int rows, int keys, int k,
         if (r < k) OUT[(long long)row * k + r] = (float)slot;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Row operations by index (Tensor::gather_dot, Tensor::scatter_weighted):
+// read rows straight from their tables instead of gathering them first.
+// ---------------------------------------------------------------------------
+
+// One warp per output: OUT[i] = A[AI[i]] . B[BI[i]].
+extern "C" __global__ void gather_dot(int n, int width, const int* __restrict__ AI,
+                                      const int* __restrict__ BI, const float* __restrict__ A,
+                                      const float* __restrict__ B, float* __restrict__ OUT)
+{
+    const long long i = (long long)blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    if (i >= n) return;  // the whole warp leaves together
+    const float* a = A + (long long)AI[i] * width;
+    const float* b = B + (long long)BI[i] * width;
+    float s = 0.0f;
+    for (int c = lane; c < width; c += 32) s = fmaf(a[c], b[c], s);
+    s = warp_sum(s);
+    if (lane == 0) OUT[i] = s;
+}
+
+// One thread per (touched destination, column): the destination's entries,
+// in increasing order (grouped on the host like index_add_rows), each
+// adding W[e] * X[SRC[e]].
+extern "C" __global__ void scatter_weighted(int touched, int width, const int* __restrict__ dests,
+                                            const int* __restrict__ offsets,
+                                            const int* __restrict__ order,
+                                            const int* __restrict__ SRC,
+                                            const float* __restrict__ W,
+                                            const float* __restrict__ X, float* __restrict__ OUT)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)touched * width) return;
+    const long long u = i / width, c = i - u * width;
+    float acc = 0.0f;
+    for (int j = offsets[u]; j < offsets[u + 1]; ++j) {
+        const int e = order[j];
+        acc = fmaf(W[e], X[(long long)SRC[e] * width + c], acc);
+    }
+    OUT[(long long)dests[u] * width + c] = acc;
+}
