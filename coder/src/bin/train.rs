@@ -23,7 +23,8 @@
 //! `--memory-layer L` replaces block L's MLP with a product-key memory
 //! (`ferron_nn::ProductKeyMemory`): `--memory-keys K` (default 256) gives
 //! K² slots, each token reads `--memory-topk` (32) of them through
-//! `--memory-key-dim`-wide (128) query halves. The memory's keys and values
+//! `--memory-key-dim`-wide (128) query halves, in each of `--memory-heads`
+//! (1) heads. The memory's keys and values
 //! train without weight decay, at `--memory-lr-mult` (1) times the learning
 //! rate. Such runs live in `runs/coder-<preset>-mem` (and `-mem-mine`), so
 //! they never touch the plain model's runs; pass the flag again to resume
@@ -330,7 +331,7 @@ fn main() {
     );
     if let (Some(m), Some(mc)) = (model.memory(), cfg.memory) {
         println!(
-            "memory in block {}: {} slots ({:.1}M parameters), {} read per token, \
+            "memory in block {}: {} slots ({:.1}M parameters), {} heads reading {} per token, \
              learning rate ×{}",
             mc.layer,
             m.slots(),
@@ -339,6 +340,7 @@ fn main() {
                 .map(|p| p.value().numel())
                 .sum::<usize>() as f64
                 / 1e6,
+            m.heads(),
             m.top_k(),
             settings.memory_lr_mult
         );
@@ -576,14 +578,17 @@ fn memory_config(args: &Args, layer: Option<usize>, n_layer: usize) -> Option<Me
         keys: args.parse("--memory-keys", 256),
         key_dim: args.parse("--memory-key-dim", 128),
         top_k: args.parse("--memory-topk", 32),
+        heads: args.parse("--memory-heads", 1),
     };
     if layer >= n_layer {
         exit_with(&format!(
             "--memory-layer {layer}: the model has blocks 0..{n_layer}"
         ));
     }
-    if m.key_dim == 0 || !(1..=m.keys).contains(&m.top_k) {
-        exit_with("--memory-topk must be between 1 and --memory-keys, --memory-key-dim above 0");
+    if m.key_dim == 0 || m.heads == 0 || !(1..=m.keys).contains(&m.top_k) {
+        exit_with(
+            "--memory-topk must be between 1 and --memory-keys, --memory-key-dim and --memory-heads above 0",
+        );
     }
     Some(m)
 }

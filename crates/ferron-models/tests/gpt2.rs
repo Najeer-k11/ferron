@@ -10,13 +10,15 @@ fn tiny() -> Gpt2 {
     tiny_with(None)
 }
 
-/// `tiny` with a 64-slot memory in place of the second block's MLP.
+/// `tiny` with a 64-slot, two-head memory in place of the second block's
+/// MLP.
 fn tiny_memory() -> Gpt2 {
     tiny_with(Some(MemoryConfig {
         layer: 1,
         keys: 8,
         key_dim: 16,
         top_k: 4,
+        heads: 2,
     }))
 }
 
@@ -111,19 +113,21 @@ fn memory_replaces_one_mlp() {
     assert!(tiny().named_buffers().is_empty());
     let d = 128;
     let mlp = (d * 4 * d + 4 * d) + (4 * d * d + d);
-    let memory = d * 32 + 2 * 32 + 2 * 8 * 16 + 64 * d;
+    // Query [d, 2 heads · 2 · 16] and its norm, sub-keys 2 × [2, 8, 16],
+    // values [64, d].
+    let memory = d * 64 + 2 * 64 + 2 * 2 * 8 * 16 + 64 * d;
     assert_eq!(
         model.num_parameters(),
         tiny().num_parameters() - mlp + memory
     );
 
     let m = model.memory().expect("has a memory");
-    assert_eq!((m.slots(), m.top_k()), (64, 4));
+    assert_eq!((m.slots(), m.top_k(), m.heads()), (64, 4, 2));
     assert!(tiny().memory().is_none());
     m.reset_slot_hits();
     let logits = model.logits(&[1, 2, 3, 4, 5, 6], 2);
     assert_eq!(logits.shape(), [2, 3, 97]);
-    assert_eq!(m.slot_hits().iter().sum::<u32>(), 6 * 4);
+    assert_eq!(m.slot_hits().iter().sum::<u32>(), 6 * 2 * 4);
 }
 
 #[test]
@@ -252,7 +256,9 @@ fn check_fake_quantization(make: fn() -> Gpt2) {
             continue;
         }
         assert_ne!(*q, *p, "{name}");
-        let (rows, cols) = (p.shape()[0], p.shape()[1]);
+        // [heads, keys, key_dim] sub-keys are rows of key_dim values.
+        let cols = p.shape()[p.shape().len() - 1];
+        let rows = p.numel() / cols;
         // Lookup tables: one channel per entry.
         let by_row = name.starts_with("wte")
             || name.starts_with("wpe")

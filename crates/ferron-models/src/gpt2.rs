@@ -70,8 +70,11 @@ pub struct MemoryConfig {
     pub keys: usize,
     /// Width of each query half.
     pub key_dim: usize,
-    /// Slots each token reads.
+    /// Slots each token reads, per head.
     pub top_k: usize,
+    /// Heads: each has its own query and sub-keys; all read the same
+    /// values, and their reads are added up.
+    pub heads: usize,
 }
 
 impl MemoryConfig {
@@ -133,9 +136,9 @@ impl Gpt2Config {
             if memory.is_some() {
                 return Err(invalid("checkpoint has more than one memory layer"));
             }
-            let &[keys, key_dim] = keys.shape.as_slice() else {
+            let &[heads, keys, key_dim] = keys.shape.as_slice() else {
                 return Err(invalid(format!(
-                    "h.{layer}.mem.keys1 must be 2-d, got {:?}",
+                    "h.{layer}.mem.keys1 must be [heads, keys, key_dim], got {:?}",
                     keys.shape
                 )));
             };
@@ -150,6 +153,7 @@ impl Gpt2Config {
                 keys,
                 key_dim,
                 top_k,
+                heads,
             });
         }
         Ok(Self {
@@ -247,7 +251,8 @@ impl Gpt2 {
         let proj_std = 0.02 / (2.0 * config.n_layer as f32).sqrt();
         Self::build(config, |name, shape| {
             Ok(if is_memory_table(name) {
-                Tensor::randn(shape, 0.0, 1.0 / (shape[1] as f32).sqrt(), rng)
+                let width = *shape.last().expect("memory tables have dimensions");
+                Tensor::randn(shape, 0.0, 1.0 / (width as f32).sqrt(), rng)
             } else if name.ends_with(".bias") || name.ends_with(".running_mean") {
                 Tensor::zeros(shape)
             } else if name.contains("ln_") || name.contains(".bn_q.") {
@@ -329,11 +334,12 @@ impl Gpt2 {
             let ffn = match config.memory {
                 Some(m) if m.layer == l => {
                     let mem = format!("{h}.mem");
-                    let q = 2 * m.key_dim;
+                    let q = m.heads * 2 * m.key_dim;
+                    let key_shape = [m.heads, m.keys, m.key_dim];
                     let memory = ProductKeyMemory::from_tensors(
                         init(&format!("{mem}.query.weight"), &[d, q])?,
-                        init(&format!("{mem}.keys1"), &[m.keys, m.key_dim])?,
-                        init(&format!("{mem}.keys2"), &[m.keys, m.key_dim])?,
+                        init(&format!("{mem}.keys1"), &key_shape)?,
+                        init(&format!("{mem}.keys2"), &key_shape)?,
                         init(&format!("{mem}.values"), &[m.keys * m.keys, d])?,
                         m.top_k,
                     );
@@ -511,10 +517,15 @@ impl Gpt2 {
             }
             let by_row =
                 matches!(name.as_str(), "wte.weight" | "wpe.weight") || is_memory_table(&name);
+            // Rows of a lookup table, or columns (output channels) of a
+            // matrix; [heads, keys, key_dim] sub-keys are rows of
+            // key_dim values.
+            let width = shape[shape.len() - 1];
+            let flat = p.value().reshape(&[numel / width, width]);
             let axis = usize::from(!by_row);
-            let rounded = fake_quantize(&p.value(), axis, bits);
-            p.set_value(rounded);
-            bytes += (numel * bits as usize).div_ceil(8) + shape[axis] * 4;
+            let channels = flat.shape()[axis];
+            p.set_value(fake_quantize(&flat, axis, bits).reshape(&shape));
+            bytes += (numel * bits as usize).div_ceil(8) + channels * 4;
         }
         bytes
     }

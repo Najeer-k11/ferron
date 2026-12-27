@@ -7,14 +7,19 @@ use crate::{BatchNorm, Linear, Module};
 
 /// Product-key memory (Lample et al., 2019): a large table of learned
 /// value vectors, of which each input reads only the `top_k` whose keys
-/// best match it.
+/// best match it, once per head.
 ///
 /// ```text
-/// q      = norm(x · W_q)                       [2·key_dim], split into q₁, q₂
-/// s₁, s₂ = q₁ · K₁ᵀ, q₂ · K₂ᵀ                   one score per sub-key (keys of each)
-/// slots  = top_k of s₁[i] + s₂[j]              over all keys² pairs (i, j), slot i·keys + j
-/// out    = Σ softmax(scores)ₘ · V[slotₘ]       V: [keys², dim]
+/// for each head h (own query projection and sub-keys, shared values):
+///     q      = norm(x · W_q)ₕ                  [2·key_dim], split into q₁, q₂
+///     s₁, s₂ = q₁ · K₁ₕᵀ, q₂ · K₂ₕᵀ             one score per sub-key (keys of each)
+///     slots  = top_k of s₁[i] + s₂[j]          over all keys² pairs (i, j), slot i·keys + j
+///     readₕ  = Σ softmax(scores)ₘ · V[slotₘ]   V: [keys², dim]
+/// out = Σₕ readₕ
 /// ```
+///
+/// Heads look at the input in different ways, so together they read more
+/// of the table than one head does.
 ///
 /// The top `top_k` pairs always lie within the top `top_k` of `s₁` crossed
 /// with the top `top_k` of `s₂`, so the search scores `2·keys` sub-keys
@@ -38,13 +43,14 @@ use crate::{BatchNorm, Linear, Module};
 /// [`slot_hits`](Self::slot_hits)): if training settles on a few slots,
 /// most of the table is wasted.
 pub struct ProductKeyMemory {
-    /// Query projection `[dim, 2·key_dim]`, no bias.
+    /// Query projection for all heads, `[dim, heads·2·key_dim]` (head by
+    /// head, each `[q₁ | q₂]`), no bias.
     pub query: Linear,
-    /// Batch norm on the query, `[2·key_dim]` features.
+    /// Batch norm on the query, `heads·2·key_dim` features.
     pub query_norm: BatchNorm,
-    /// Sub-keys for the first query half, `[keys, key_dim]`.
+    /// Sub-keys for the first query half, `[heads, keys, key_dim]`.
     pub keys1: Var,
-    /// Sub-keys for the second query half, `[keys, key_dim]`.
+    /// Sub-keys for the second query half, `[heads, keys, key_dim]`.
     pub keys2: Var,
     /// The memory, `[keys², dim]`.
     pub values: Var,
@@ -53,26 +59,33 @@ pub struct ProductKeyMemory {
 }
 
 impl ProductKeyMemory {
-    /// A memory of `keys²` slots read by inputs of width `dim`. Query and
-    /// keys are drawn so that scores start with unit variance; values from
-    /// N(0, 1/dim).
+    /// A memory of `keys²` slots read by inputs of width `dim` through
+    /// `heads` heads. Query and keys are drawn so that scores start with
+    /// unit variance; values from N(0, 1/dim).
     ///
     /// # Panics
     /// As for [`from_tensors`](Self::from_tensors).
-    pub fn new(dim: usize, key_dim: usize, keys: usize, top_k: usize, rng: &mut Rng) -> Self {
+    pub fn new(
+        dim: usize,
+        key_dim: usize,
+        keys: usize,
+        top_k: usize,
+        heads: usize,
+        rng: &mut Rng,
+    ) -> Self {
         let std = |fan_in: usize| 1.0 / (fan_in as f32).sqrt();
         Self::from_tensors(
-            Tensor::randn(&[dim, 2 * key_dim], 0.0, std(dim), rng),
-            Tensor::randn(&[keys, key_dim], 0.0, std(key_dim), rng),
-            Tensor::randn(&[keys, key_dim], 0.0, std(key_dim), rng),
+            Tensor::randn(&[dim, heads * 2 * key_dim], 0.0, std(dim), rng),
+            Tensor::randn(&[heads, keys, key_dim], 0.0, std(key_dim), rng),
+            Tensor::randn(&[heads, keys, key_dim], 0.0, std(key_dim), rng),
             Tensor::randn(&[keys * keys, dim], 0.0, std(dim), rng),
             top_k,
         )
     }
 
     /// Builds the layer from explicit tensors: the query weight
-    /// `[dim, 2·key_dim]`, both sub-key sets `[keys, key_dim]` and the
-    /// values `[keys², dim]`. The query norm starts as the identity (set
+    /// `[dim, heads·2·key_dim]`, both sub-key sets `[heads, keys, key_dim]`
+    /// and the values `[keys², dim]`. The query norm starts as the identity (set
     /// [`query_norm`](Self::query_norm)'s parameters and running statistics
     /// to load saved ones).
     ///
@@ -87,10 +100,10 @@ impl ProductKeyMemory {
     ) -> Self {
         let (k1, k2, v, q) = (keys1.shape(), keys2.shape(), values.shape(), query.shape());
         assert!(
-            k1.len() == 2 && k1 == k2,
-            "sub-keys must be two [keys, key_dim] matrices, got {k1:?} and {k2:?}"
+            k1.len() == 3 && k1 == k2 && k1.iter().all(|&n| n > 0),
+            "sub-keys must be two [heads, keys, key_dim] tensors, got {k1:?} and {k2:?}"
         );
-        let (keys, key_dim) = (k1[0], k1[1]);
+        let (heads, keys, key_dim) = (k1[0], k1[1], k1[2]);
         assert!(
             v.len() == 2 && v[0] == keys * keys,
             "values must be [keys² = {}, dim], got {v:?}",
@@ -98,8 +111,8 @@ impl ProductKeyMemory {
         );
         assert_eq!(
             q,
-            [v[1], 2 * key_dim],
-            "query weight must be [dim, 2·key_dim]"
+            [v[1], heads * 2 * key_dim],
+            "query weight must be [dim, heads·2·key_dim]"
         );
         assert!(
             (1..=keys).contains(&top_k),
@@ -107,7 +120,7 @@ impl ProductKeyMemory {
         );
         Self {
             query: Linear::from_tensors(query, None),
-            query_norm: BatchNorm::new_1d(2 * key_dim),
+            query_norm: BatchNorm::new_1d(heads * 2 * key_dim),
             keys1: Var::parameter(keys1),
             keys2: Var::parameter(keys2),
             values: Var::parameter(values),
@@ -116,14 +129,19 @@ impl ProductKeyMemory {
         }
     }
 
-    /// Sub-keys per query half; the memory has `keys()²` slots.
-    pub fn keys(&self) -> usize {
+    /// Number of heads, each with its own query and sub-keys.
+    pub fn heads(&self) -> usize {
         self.keys1.shape()[0]
+    }
+
+    /// Sub-keys per query half and head; the memory has `keys()²` slots.
+    pub fn keys(&self) -> usize {
+        self.keys1.shape()[1]
     }
 
     /// Width of each query half.
     pub fn key_dim(&self) -> usize {
-        self.keys1.shape()[1]
+        self.keys1.shape()[2]
     }
 
     /// Number of memory slots, `keys()²`.
@@ -131,7 +149,7 @@ impl ProductKeyMemory {
         self.values.shape()[0]
     }
 
-    /// Slots read per input.
+    /// Slots read per input and head.
     pub fn top_k(&self) -> usize {
         self.top_k
     }
@@ -153,38 +171,51 @@ impl ProductKeyMemory {
         self.hits.borrow_mut().fill(0);
     }
 
-    /// The slots each of `n` queries reads: for query `r`, entries
-    /// `r·top_k..(r+1)·top_k` of the three returned lists give the slot and
-    /// its first- and second-half sub-key indices.
-    fn select(&self, q1: &Tensor, q2: &Tensor, n: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-        let (keys, k) = (self.keys(), self.top_k);
-        // Scores for every sub-key; on a GPU these are computed there and
-        // downloaded, as the search itself runs on the CPU.
-        let s1 = q1.matmul_nt(&self.keys1.value());
-        let s2 = q2.matmul_nt(&self.keys2.value());
-        let (s1, s2) = (s1.data(), s2.data());
-        let mut slots = Vec::with_capacity(n * k);
-        let mut sub1 = Vec::with_capacity(n * k);
-        let mut sub2 = Vec::with_capacity(n * k);
+    /// The slots `n` inputs read, given their normalized queries
+    /// `[n, heads·2·key_dim]`. Entry `(r·heads + head)·top_k + m` of the
+    /// three lists is input `r`'s `m`-th read in `head`: the slot, and its
+    /// first- and second-half sub-keys as rows of the `[heads·keys, key_dim]`
+    /// flattened key tables.
+    fn select(&self, q: &Tensor, n: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let (heads, keys, h, k) = (self.heads(), self.keys(), self.key_dim(), self.top_k);
+        // Scores for every sub-key, head by head; on a GPU these are
+        // computed there and downloaded, as the search runs on the CPU.
+        let (k1, k2) = (self.keys1.value(), self.keys2.value());
+        let scores: Vec<(Tensor, Tensor)> = (0..heads)
+            .map(|hd| {
+                let half = |keys_t: &Tensor, offset: usize| {
+                    q.narrow(-1, hd * 2 * h + offset, h)
+                        .matmul_nt(&keys_t.narrow(0, hd, 1).reshape(&[keys, h]))
+                };
+                (half(&k1, 0), half(&k2, h))
+            })
+            .collect();
+        let scores: Vec<(&[f32], &[f32])> =
+            scores.iter().map(|(a, b)| (a.data(), b.data())).collect();
+        let total = n * heads * k;
+        let mut slots = Vec::with_capacity(total);
+        let mut sub1 = Vec::with_capacity(total);
+        let mut sub2 = Vec::with_capacity(total);
         let mut candidates = Vec::with_capacity(k * k);
         let mut hits = self.hits.borrow_mut();
         for r in 0..n {
-            let (row1, row2) = (&s1[r * keys..][..keys], &s2[r * keys..][..keys]);
-            let best1 = top_k_indices(row1, k);
-            let best2 = top_k_indices(row2, k);
-            candidates.clear();
-            for &i in &best1 {
-                for &j in &best2 {
-                    candidates.push((row1[i] + row2[j], i, j));
+            for (hd, (s1, s2)) in scores.iter().enumerate() {
+                let (row1, row2) = (&s1[r * keys..][..keys], &s2[r * keys..][..keys]);
+                let best1 = top_k_indices(row1, k);
+                let best2 = top_k_indices(row2, k);
+                candidates.clear();
+                for &i in &best1 {
+                    for &j in &best2 {
+                        candidates.push((row1[i] + row2[j], i, j));
+                    }
                 }
-            }
-            let chosen = top_k_by(&mut candidates, k, |c| c.0);
-            for &(_, i, j) in chosen {
-                let slot = i * keys + j;
-                hits[slot] = hits[slot].saturating_add(1);
-                slots.push(slot);
-                sub1.push(i);
-                sub2.push(j);
+                for &(_, i, j) in top_k_by(&mut candidates, k, |c| c.0) {
+                    let slot = i * keys + j;
+                    hits[slot] = hits[slot].saturating_add(1);
+                    slots.push(slot);
+                    sub1.push(hd * keys + i);
+                    sub2.push(hd * keys + j);
+                }
             }
         }
         (slots, sub1, sub2)
@@ -214,31 +245,40 @@ fn top_k_by<T>(items: &mut [T], k: usize, score: impl Fn(&T) -> f32) -> &[T] {
 }
 
 impl Module for ProductKeyMemory {
-    /// `[…, dim]` → `[…, dim]`, each position read independently.
+    /// `[…, dim]` → `[…, dim]`, each position read independently (in
+    /// evaluation mode; training mode normalizes queries over the batch).
     fn forward(&self, input: &Var) -> Var {
         let shape = input.shape();
         let dim = *shape.last().expect("memory input needs dimensions");
         let n: usize = shape[..shape.len() - 1].iter().product();
-        let (h, k) = (self.key_dim(), self.top_k);
+        let (heads, keys, h, k) = (self.heads(), self.keys(), self.key_dim(), self.top_k);
         let x = input.reshape(&[n, dim]);
         let q = self.query_norm.forward(&self.query.forward(&x));
-        let (q1, q2) = (q.narrow(-1, 0, h), q.narrow(-1, h, h));
-        let (slots, sub1, sub2) = self.select(&q1.value(), &q2.value(), n);
+        let (slots, sub1, sub2) = self.select(&q.value(), n);
 
         // The chosen pairs' scores again, now through the graph: each
-        // query's k selected sub-keys [n, k, h] times the query [n, h, 1].
-        let score = |keys: &Var, sub: &[usize], q: &Var| {
-            keys.select_rows(sub)
-                .reshape(&[n, k, h])
-                .matmul(&q.reshape(&[n, h, 1]))
-                .reshape(&[n, k])
+        // (input, head)'s k selected sub-keys [k, h] times its query half.
+        let q = q.reshape(&[n * heads, 2 * h]);
+        let score = |keys_v: &Var, sub: &[usize], offset: usize| {
+            keys_v
+                .reshape(&[heads * keys, h])
+                .select_rows(sub)
+                .reshape(&[n * heads, k, h])
+                .matmul(&q.narrow(-1, offset, h).reshape(&[n * heads, h, 1]))
+                .reshape(&[n * heads, k])
         };
-        let weights = score(&self.keys1, &sub1, &q1)
-            .add(&score(&self.keys2, &sub2, &q2))
+        let weights = score(&self.keys1, &sub1, 0)
+            .add(&score(&self.keys2, &sub2, h))
             .softmax(-1);
-        let read = self.values.select_rows(&slots).reshape(&[n, k, dim]);
-        let out = weights.reshape(&[n, 1, k]).matmul(&read);
-        out.reshape(&shape)
+        let read = self
+            .values
+            .select_rows(&slots)
+            .reshape(&[n * heads, k, dim]);
+        let per_head = weights.reshape(&[n * heads, 1, k]).matmul(&read);
+        per_head
+            .reshape(&[n, heads, dim])
+            .sum_axis(1, false)
+            .reshape(&shape)
     }
 
     fn parameters(&self) -> Vec<Var> {
